@@ -54,6 +54,30 @@
 
 ## 未发布
 
+### 助手正文统一 MarkdownBody（深色表格排版）
+
+工具调用卡片没问题，丑的是正文。根因不在模型，在排版层：
+
+- **表格完全没样式** —— 助手最常输出的就是表格（节点表、配额表、清理清单），
+  之前只有 `[&_code]`/`[&_h2]` 这几条零散 arbitrary variants，`table/thead/th/td` 一条都没有；
+- **`prose-invert` 是空类** —— 它来自 `@tailwindcss/typography`，本项目没装这个插件；
+- **三套渲染实现**：Assistant 内联 `marked`、`AIAnalysisToast` 手写正则（连表格都不支持）、
+  `docker/utils.renderMarkdown`，各配一套散装类名，同一个助手在三处长得不一样。
+
+现在收敛成一套：
+
+| 层 | 文件 | 职责 |
+|---|---|---|
+| 解析 | `client/src/utils/markdown.ts` | 全站唯一入口（marked gfm + DOMPurify，异常回退转义纯文本） |
+| 容器 | `client/src/components/MarkdownBody.tsx` | 只加 `.markdown-body`，不带任何内联样式 |
+| 排版 | `client/src/index.css` | `.markdown-body` 完整深色规则：标题层级、列表、引用、分割线、链接、行内码、代码块（内层 code 不叠样式）、表格（深色表头 / 单元格边框 / 斑马纹 / 悬停高亮 / 表头 nowrap） |
+| 调用方 | Assistant、AIAnalysisToast、Docker BatchAnalysis、DiagnosisPanel | 一律 `<MarkdownBody text={...} />` |
+
+测试：结构 3 条（表格四件套、标题/列表/代码块/引用/链接、空文本）、净化 3 条
+（script/事件属性、`javascript:` 链接、表格内的脚本）、样式回归 3 条
+（`.markdown-body` 是否覆盖表格四件套、`pre code` 是否清掉行内样式、Assistant 里
+**不允许再出现 `prose-invert`**）；全量 **4123 通过 + 1 跳过**。
+
 ### AI Shell：长命令心跳 + 只读进程替换不再误判 + progress 补文案
 
 真机实测（243 / Strata）暴露的三个体验问题，全部修掉并复验：
