@@ -9,7 +9,7 @@
 
 import { useEffect, useRef } from 'react';
 import { Stethoscope, Loader, CheckCircle, Copy, Check, X } from 'lucide-react';
-import { renderMarkdown } from './utils';
+import MarkdownBody from '../../components/MarkdownBody';
 
 interface DiagnosisPanelProps {
   panelKey: string;
@@ -79,16 +79,9 @@ function DiagnosisPanel({ containerName, loading, text, copied, onCopy, onClose 
             诊断未开始
           </div>
         ) : (
-          <div
-            className="text-sm text-dark-200 leading-relaxed prose-invert
-              [&_h1]:text-base [&_h2]:text-sm [&_h3]:text-xs [&_h1_h2_h3]:font-bold [&_h1_h2_h3]:mt-3 [&_h1_h2_h3]:mb-1
-              [&_code]:bg-dark-800 [&_code]:px-1 [&_code]:py-0.5 [&_code]:rounded [&_code]:text-xs
-              [&_ul]:list-disc [&_ul]:ml-4 [&_ol]:list-decimal [&_ol]:ml-4
-              [&_li]:text-xs [&_li]:my-0.5
-              [&_pre]:bg-dark-900 [&_pre]:p-2 [&_pre]:rounded [&_pre]:text-xs [&_pre]:overflow-x-auto
-              [&_strong]:text-dark-100
-              [&_blockquote]:border-l-2 [&_blockquote]:border-accent-500/30 [&_blockquote]:pl-3 [&_blockquote]:text-dark-400"
-            dangerouslySetInnerHTML={{ __html: renderMarkdown(text) }}
+          <MarkdownBody
+            className="max-h-80 overflow-y-auto"
+            text={text}
           />
         )}
       </div>

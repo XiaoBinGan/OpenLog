@@ -7,8 +7,6 @@ import {
 } from 'lucide-react';
 import { useAssistantContext } from '../contexts/AssistantContext';
 import type { ContextSettings } from '../contexts/AssistantContext';
-import { marked } from 'marked';
-import { sanitizeHtml } from '../utils/sanitize';
 import { apiFetch } from '../api/client';
 import { createSSELineSplitter, parseSSEDataLine } from '../utils/sseLines';
 import { applyToolResult, appendToolProgress, settleToolCalls } from '../utils/toolCallState';
@@ -24,6 +22,7 @@ import {
   type ContextConfigLike,
 } from '../utils/contextUsage';
 import { ContextUsageBar, ContextSettingsPanel, ContextAdviceBanner } from '../components/AssistantContextPanel';
+import MarkdownBody from '../components/MarkdownBody';
 
 const QUICK_PROMPTS = [
   '如何排查 CPU 飙高问题？',
@@ -35,12 +34,6 @@ const QUICK_PROMPTS = [
   'Redis 内存占用过高怎么优化？',
   'Kubernetes Pod CrashLoopBackOff 排查',
 ];
-
-// ── Markdown 渲染（带代码高亮简化版）──
-// LLM 输出是不可信文本：解析后立即用 DOMPurify 白名单净化。
-function renderMarkdown(text: string): string {
-  return sanitizeHtml(marked.parse(text, { breaks: true }) as string);
-}
 
 // ── 对话列表项 ──
 function ConvItem({ title, isActive, onSelect, onDelete, usagePercent }: {
@@ -912,11 +905,8 @@ export default function Assistant() {
                       </div>
                     )}
                     {msg.content ? (
-                      <div className="prose-invert [&_code]:bg-dark-800 [&_code]:px-1 [&_code]:py-0.5 [&_code]:rounded [&_code]:text-xs [&_code]:font-mono
-                        [&_pre]:bg-dark-800 [&_pre]:p-3 [&_pre]:rounded-lg [&_pre]:mt-2 [&_pre]:overflow-x-auto
-                        [&_strong]:text-dark-100 [&_ul]:list-disc [&_ul]:pl-4 [&_ol]:list-decimal [&_ol]:pl-4
-                        [&_li]:text-xs [&_h1]:text-base [&_h2]:text-sm [&_h3]:text-xs [&_h1_h2_h3]:font-bold [&_h1_h2_h3]:mt-2 [&_h1_h2_h3]:mb-1
-                        [&_p]:my-1" dangerouslySetInnerHTML={{ __html: renderMarkdown(msg.content) }} />
+                      // 排版全在 index.css 的 .markdown-body（含表格样式）
+                      <MarkdownBody text={msg.content} testId="assistant-message-body" />
                     ) : msg.streaming ? (
                       <div className="flex items-center gap-2 text-dark-500"><Loader className="w-4 h-4 animate-spin" /> 思考中...</div>
                     ) : null}

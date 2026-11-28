@@ -1,10 +1,10 @@
 import { useState, useEffect, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { Brain, AlertTriangle, XCircle, X, Loader, ChevronRight, Send, BookOpen } from 'lucide-react';
-import { sanitizeHtml } from '../utils/sanitize';
 import { analysisToastKey } from '../utils/alertKeys';
 import { useToast } from '../contexts/ToastContext';
 import { buildAnalysisNotice } from '../utils/analysisNotice';
+import MarkdownBody from './MarkdownBody';
 
 interface AIAnalysisToastProps {
   wsRef: React.RefObject<WebSocket | null>;
@@ -221,13 +221,9 @@ export default function AIAnalysisToast({ wsRef, onViewLogs }: AIAnalysisToastPr
                   </div>
                 </button>
                 {expanded === toast.id && (
-                  <div
-                    className="text-sm text-dark-200 leading-relaxed max-h-64 overflow-y-auto
-                      [&_h2]:text-dark-100 [&_h2]:text-sm [&_h2]:font-bold [&_h2]:mt-3 [&_h2]:mb-1
-                      [&_h3]:text-dark-200 [&_h3]:text-xs [&_h3]:font-semibold
-                      [&_code]:bg-dark-800 [&_code]:px-1 [&_code]:py-0.5 [&_code]:rounded [&_code]:text-xs
-                      [&_li]:text-dark-300 [&_li]:text-xs [&_li]:ml-3"
-                    dangerouslySetInnerHTML={{ __html: toMarkdownHtml(toast.analysis) }}
+                  <MarkdownBody
+                    className="max-h-64 overflow-y-auto"
+                    text={toast.analysis}
                   />
                 )}
               </div>
@@ -242,18 +238,3 @@ export default function AIAnalysisToast({ wsRef, onViewLogs }: AIAnalysisToastPr
   );
 }
 
-function toMarkdownHtml(md: string): string {
-  const html = md
-    .replace(/^##\s+(.+)$/gm, '<h2>$1</h2>')
-    .replace(/^###\s+(.+)$/gm, '<h3>$1</h3>')
-    .replace(/^\d+\.\s+(.+)$/gm, '<li>$1</li>')
-    .replace(/^[-*]\s+(.+)$/gm, '<li>$1</li>')
-    .replace(/(<li>.*<\/li>\n?)+/g, (match) => `<ul>${match}</ul>`)
-    .replace(/\n\n+/g, '</p><p>')
-    .replace(/`([^`]+)`/g, '<code>$1</code>')
-    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-    .replace(/^(?!<[hupul])/gm, '')
-    .replace(/^(.+)$/gm, (line) => line.startsWith('<') ? line : `<p>${line}</p>`);
-  // LLM answer text is untrusted: sanitize before it reaches dangerouslySetInnerHTML.
-  return sanitizeHtml(html);
-}

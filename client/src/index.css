@@ -106,3 +106,139 @@ body {
 .font-mono {
   font-family: 'JetBrains Mono', 'Fira Code', monospace;
 }
+
+/* ────────────────────────────── Markdown 正文 ──────────────────────────────
+   助手回答 / AI 分析 / Docker 诊断共用（见 components/MarkdownBody.tsx）。
+
+   为什么不用 @tailwindcss/typography：它没装，`prose-invert` 一直是空类；
+   而 prose 的默认排版是亮色，逐条覆盖反而比直接写一段更啰嗦。
+   这里给深色主题一套完整规则，重点是**表格**——助手最常输出的就是表格，
+   之前完全没样式（白底黑字、无边框、列宽乱），是「正文太丑」的主因。 */
+.markdown-body {
+  font-size: 13px;
+  line-height: 1.7;
+  color: #d4d4d8;
+  word-break: break-word;
+}
+.markdown-body > :first-child { margin-top: 0; }
+.markdown-body > :last-child { margin-bottom: 0; }
+
+.markdown-body p { margin: 0 0 10px; }
+.markdown-body h1,
+.markdown-body h2,
+.markdown-body h3,
+.markdown-body h4,
+.markdown-body h5,
+.markdown-body h6 {
+  color: #f4f4f5;
+  font-weight: 600;
+  line-height: 1.35;
+  margin: 18px 0 8px;
+}
+.markdown-body h1 { font-size: 16px; }
+.markdown-body h2 { font-size: 15px; }
+.markdown-body h3 { font-size: 14px; }
+.markdown-body h4,
+.markdown-body h5,
+.markdown-body h6 { font-size: 13px; }
+
+.markdown-body ul,
+.markdown-body ol { margin: 0 0 10px; padding-left: 20px; }
+.markdown-body ul { list-style: disc; }
+.markdown-body ol { list-style: decimal; }
+.markdown-body li { margin: 3px 0; }
+.markdown-body li > ul,
+.markdown-body li > ol { margin: 4px 0; }
+.markdown-body li::marker { color: #71717a; }
+
+.markdown-body a {
+  color: #38bdf8;
+  text-decoration: none;
+  border-bottom: 1px solid rgba(56, 189, 248, 0.35);
+}
+.markdown-body a:hover { border-bottom-color: #38bdf8; }
+
+.markdown-body strong { color: #fafafa; font-weight: 600; }
+.markdown-body em { color: #e4e4e7; }
+.markdown-body del { color: #71717a; }
+
+.markdown-body hr {
+  border: 0;
+  border-top: 1px solid #32323a;
+  margin: 16px 0;
+}
+
+.markdown-body blockquote {
+  margin: 0 0 10px;
+  padding: 4px 12px;
+  border-left: 3px solid #3f3f46;
+  border-radius: 0 6px 6px 0;
+  background: rgba(63, 63, 70, 0.18);
+  color: #a1a1aa;
+}
+.markdown-body blockquote > :last-child { margin-bottom: 0; }
+
+/* 行内代码 */
+.markdown-body code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  padding: 1px 5px;
+  border: 1px solid #32323a;
+  border-radius: 4px;
+  background: #1e1e26;
+  color: #e4e4e7;
+}
+/* 代码块：内层 code 不再叠加行内样式（否则出现双背景 / 双边框） */
+.markdown-body pre {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border: 1px solid #2a2a33;
+  border-radius: 8px;
+  background: #14141a;
+  overflow-x: auto;
+  line-height: 1.6;
+}
+.markdown-body pre code {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 12px;
+  color: #d4d4d8;
+  white-space: pre;
+}
+
+/* 表格：深色表头 + 单元格边框 + 斑马纹 + 悬停高亮 */
+.markdown-body table {
+  width: 100%;
+  margin: 0 0 12px;
+  border-collapse: collapse;
+  font-size: 12px;
+  table-layout: auto;
+}
+.markdown-body thead th {
+  background: #1e1e26;
+  color: #e4e4e7;
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+}
+.markdown-body th,
+.markdown-body td {
+  border: 1px solid #32323a;
+  padding: 6px 10px;
+  vertical-align: top;
+}
+.markdown-body td { color: #d4d4d8; }
+.markdown-body tbody tr:nth-child(even) { background: rgba(30, 30, 38, 0.45); }
+.markdown-body tbody tr:hover { background: rgba(14, 165, 233, 0.07); }
+.markdown-body table code { white-space: nowrap; }
+.markdown-body caption {
+  caption-side: bottom;
+  padding-top: 6px;
+  font-size: 11px;
+  color: #71717a;
+}
+
+/* 表格过宽时的兜底：容器内横向滚动，不撑破气泡 */
+.markdown-body .table-wrap,
+.markdown-body table { max-width: 100%; }

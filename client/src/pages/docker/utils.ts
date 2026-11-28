@@ -5,13 +5,14 @@
  * 不含任何 state，所以可以放心被父页面和行组件共用。
  */
 
-import { marked } from 'marked';
-import { sanitizeHtml } from '../../utils/sanitize';
+import { renderMarkdownToHtml } from '../../utils/markdown';
 
+/**
+ * @deprecated 页面已改用 `<MarkdownBody>`（排版在 index.css 的 .markdown-body）。
+ * 保留这个导出只为兼容可能的外部引用，内部直接复用统一实现，避免两套 marked 配置漂移。
+ */
 export function renderMarkdown(md: string): string {
-  // DOMPurify runs at the source so every dangerouslySetInnerHTML in this page
-  // (batch analysis + fix suggestions) is already sanitized.
-  return sanitizeHtml(marked.parse(md, { breaks: true }) as string);
+  return renderMarkdownToHtml(md);
 }
 
 export const getStateColor = (state: string, exitType?: string | null) => {

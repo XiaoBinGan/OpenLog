@@ -6,7 +6,7 @@
  */
 
 import { CheckCircle, AlertCircle, X } from 'lucide-react';
-import { renderMarkdown } from './utils';
+import MarkdownBody from '../../components/MarkdownBody';
 
 interface BatchAnalysisProps {
   batchResult: any;
@@ -34,12 +34,9 @@ function BatchAnalysis({ batchResult, onClose }: BatchAnalysisProps) {
       </div>
       {batchResult.status === 'done' && batchResult.analysis && (
         <div className="p-4">
-          <div
-            className="text-sm text-dark-200 leading-relaxed prose-invert max-h-96 overflow-y-auto
-              [&_h1]:text-base [&_h2]:text-sm [&_h3]:text-xs [&_h1_h2_h3]:font-bold [&_h1_h2_h3]:mt-3 [&_h1_h2_h3]:mb-1
-              [&_code]:bg-dark-800 [&_code]:px-1 [&_code]:py-0.5 [&_code]:rounded [&_code]:text-xs
-              [&_li]:text-xs [&_li]:ml-3"
-            dangerouslySetInnerHTML={{ __html: renderMarkdown(batchResult.analysis) }}
+          <MarkdownBody
+            className="max-h-96 overflow-y-auto"
+            text={batchResult.analysis}
           />
         </div>
       )}
