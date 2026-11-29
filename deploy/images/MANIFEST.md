@@ -27,6 +27,8 @@
 
 | 归档文件 | 镜像 | 镜像 ID | commit | 大小 | 归档时间 | SHA256 | 备注 | 位置 |
 |---|---|---|---|---|---|---|---|---|
+| `openlog-2ea310c5-20261129-210244.tar.gz` | `openlog:2ea310c5` | `-` | `2ea310c5` | 197M | 2026-11-29 21:02 | `eb24ee99a335…` | 最新（linux/amd64）**v1.7.5**：日志页跳到最早 + 容量告警按设备覆盖（含远程接线） | 本地 + 离线包 |
+| `openlog-2ea310c5-20261129-210334.tar.gz` | `openlog:2ea310c5` | `-` | `2ea310c5` | 188M | 2026-11-29 21:03 | `044ca50129b8…` | 同上（linux/arm64） | 本地 + 离线包 |
 | `openlog-4b71f31f-20261129-203046.tar.gz` | `openlog:4b71f31f` | `-` | `4b71f31f` | 197M | 2026-11-29 20:30 | `88cb44ca193c…` | 最新（linux/amd64）**v1.7.4**：generate-sample 恢复持久化/分析副作用 + docker 死路由清理（含 DELETE 误删回归修复） | 本地 + 离线包 |
 | `openlog-4b71f31f-20261129-203148.tar.gz` | `openlog:4b71f31f` | `-` | `4b71f31f` | 188M | 2026-11-29 20:31 | `dd91e9abe768…` | 同上（linux/arm64） | 本地 + 离线包 |
 | `openlog-baf7c7ab-20261129-201216.tar.gz` | `openlog:baf7c7ab` | `-` | `baf7c7ab` | 197M | 2026-11-29 20:12 | `21e12e8d258c…` | 最新（linux/amd64）**v1.7.3**：82 处 5xx 契约 / streamLevels 设置化 / generate-sample 批量写 / 远程 CPU 同源 | 本地 + 离线包 |
