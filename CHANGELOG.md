@@ -5,6 +5,41 @@
 
 ---
 
+## v1.7.4 — 2026-11-29
+
+清理 v1.7.3 留下的两条取舍，并修一个在这一轮里由我自己引入的回归。
+
+### `generate-sample` 恢复副作用（不再「只写内存」）
+
+v1.7.3 为了避开 O(n²) 的逐条 `unshift` 让批量路径绕过了 `saveLog`，副作用也一起丢了：
+合成日志既不入 `log_persistence`，也不进 ERROR 自动分析队列 —— 用它验证持久化链路会看不到任何效果。
+
+现在把「内存写入」和「副作用」解耦：
+
+- `server/index.js` 抽出 `afterLogAppended(log, source, settings)`（持久化 + 自动分析两段判据），
+  新增 `saveLogBatch(entries, source)` 逐条走同一套判据；`saveLog` 改为 `unshift` + `afterLogAppended`；
+- `routes/logs.js` 的 `generate-sample` 保持一次性 `bulkPrependLogs`（O(n)），
+  之后调一次注入的 `saveLogBatch`（来源标成 `演示数据`，合成 ERROR 能被区分）；
+- 副作用失败只 `console.warn`，不把演示接口打成 500（数据已经进了内存缓冲）；
+- `saveLogBatch` 是**可选注入**，不传时行为与 v1.7.3 完全一致（老调用方/测试无需改）。
+
+### docker 启停路由：死代码清掉 + 两条被吞掉的操作恢复
+
+`POST /api/docker/:sourceId/:containerId/:op` 的通用路由注册在 5 条专用路由**之前**，
+所以那 5 条（start/stop/restart/pause/unpause）永远不可达。清理时发现两个真问题：
+
+1. **`pause` / `unpause` 只由那 5 条不可达路由提供** —— 通用路由的 `switch` 里没有这两个分支，
+   等于这两个操作从未真正可用。现已补进 `switch`。
+2. **`DELETE /api/docker/:sourceId/:containerId` 也在同一段里** —— 它靠**方法**区分，不受通用路由影响，
+   是「删除容器」的唯一入口。清理死代码时被我一并删掉，导致删除功能 404（被 `error-contract-docker-skills`
+   的用例当场抓到）。现已恢复，并保留 `runDockerOp` 里 404/500 的细分（`DOCKER_REMOVE_FAILED`）。
+
+### 验证
+
+- 全量 **4603 通过 + 1 跳过**（208 文件）；server/client lint 0/0；build ✅
+- 新增用例 3 条（`saveLogBatch` 注入/抛错/未注入三种路径）
+- 回归被测试当场拦下：`docker*.test.js + error-contract-docker-skills` 137 通过（含 `DELETE` 404 形状与 `DOCKER_REMOVE_FAILED`）
+
 ## v1.7.3 — 2026-11-29
 
 v1.7.2 结余的 5 条全部处理完（82 处 5xx 契约 + 3 条深度项），**6 个并行代理**按文件所有权切分。

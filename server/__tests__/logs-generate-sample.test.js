@@ -38,7 +38,7 @@ const {
  * `logs` 由测试自己持有并注入 —— 路由必须**原地**修改它（index.js 里是同一个引用），
  * 所以这里可以直接对最终缓冲做断言。
  */
-async function startApp({ preset = [] } = {}) {
+async function startApp({ preset = [], saveLogBatch } = {}) {
   const app = express();
   app.use(express.json());
   const saveLog = vi.fn();
@@ -49,6 +49,8 @@ async function startApp({ preset = [] } = {}) {
       logs,
       ensureSettings: () => ({}),
       saveLog,
+      // v1.7.4：批量副作用入口（持久化 + ERROR 自动分析）。不传时必须保持旧行为。
+      ...(saveLogBatch ? { saveLogBatch } : {}),
       broadcast,
     }),
   );
@@ -396,5 +398,42 @@ describe('POST /api/logs/generate-sample —— 批量写（写放大回归）',
     }
     // 级别分布沿用随机抽取：600 条里至少出现 3 种（不是全部压成一种）
     expect(new Set(generated.map((l) => l.level)).size).toBeGreaterThanOrEqual(3);
+  });
+});
+
+// ─── v1.7.4：批量路径恢复副作用（持久化 + 自动分析）─────────────────────────
+describe('generate-sample 的副作用（v1.7.4）', () => {
+  it('注入了 saveLogBatch → 整批交给它一次，来源标成「演示数据」', async () => {
+    const calls = [];
+    const saveLogBatch = (entries, source) => {
+      calls.push({ count: entries.length, source });
+      return entries.length;
+    };
+    const h = await startApp({ saveLogBatch });
+    const res = await postSample(h.base, { body: { count: 120 } });
+    expect(res.status).toBe(200);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].count).toBe(120);
+    // 合成 ERROR 不能被当成真实故障分析：来源必须可区分
+    expect(calls[0].source.name).toBe('演示数据');
+    await h.close();
+  });
+
+  it('saveLogBatch 抛错不影响响应（数据已进内存缓冲）', async () => {
+    const h = await startApp({ saveLogBatch: () => { throw new Error('db down'); } });
+    const res = await postSample(h.base, { body: { count: 10 } });
+    expect(res.status).toBe(200);
+    expect(res.body.count).toBe(10);
+    expect(h.logs.length).toBe(10);
+    await h.close();
+  });
+
+  it('不注入 saveLogBatch → 旧行为不变（只写内存 + 广播，不炸）', async () => {
+    const h = await startApp();
+    const res = await postSample(h.base, { body: { count: 5 } });
+    expect(res.status).toBe(200);
+    expect(res.body.count).toBe(5);
+    expect(h.saveLog).not.toHaveBeenCalled();
+    await h.close();
   });
 });

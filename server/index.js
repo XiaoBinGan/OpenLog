@@ -1580,16 +1580,16 @@ export async function persistLogRecord(log, source = null) {
   }
 }
 
-function saveLog(log, source = null) {
-  logs.unshift(log);
-
-  // Keep only last 10000 logs
-  if (logs.length > 10000) {
-    logs.pop();
-  }
-
+/**
+ * 日志「已经进了内存缓冲」之后的两个副作用：持久化 + 自动分析。
+ *
+ * 抽出来是为了让批量入口（`saveLogBatch`）复用同一套判据 —— 之前 generate-sample
+ * 为了避开 O(n²) 的逐条 unshift 绕过了 saveLog，副作用也一起丢了，
+ * 导致合成数据既不进库也不进分析队列。现在内存写入与副作用解耦：
+ * 单条走 saveLog，批量走 saveLogBatch，副作用口径完全一致。
+ */
+function afterLogAppended(log, source, settings) {
   // 🚀 日志持久化到数据库（可选）
-  const settings = ensureSettings();
   if (settings.logPersistence) {
     // 存量脏数据自愈（P2-4 的配对方）：243 上已被写成小写/非法级别的
     // logPersistenceLevels 如果直接 includes()，会让持久化静默一条不落。
@@ -1607,6 +1607,32 @@ function saveLog(log, source = null) {
   if ((log.level === 'ERROR' || log.level === 'FATAL') && autoAnalysisEnabled) {
     enqueueAnalysis(log, source);
   }
+}
+
+/** 单条写入：内存 unshift（删最旧）+ 副作用。 */
+function saveLog(log, source = null) {
+  logs.unshift(log);
+  if (logs.length > 10000) logs.pop();  // Keep only last 10000 logs
+  afterLogAppended(log, source, ensureSettings());
+}
+
+/**
+ * 批量写入：调用方负责把整批**一次性**放进内存缓冲（O(n) 而不是 N 次 unshift），
+ * 这里只补副作用，口径与 `saveLog` 完全一致。
+ *
+ * 为什么需要它：generate-sample 的 count 上限 1000，逐条 saveLog 是 1e7 次元素搬移 +
+ * 1000 次同步广播；但完全绕过 saveLog 又会让合成日志不进库、不进分析队列（v1.7.3 的取舍）。
+ * 拆成「内存写入」与「副作用」两段后，两头都能兼顾。
+ */
+function saveLogBatch(entries, source = null, settings = null) {
+  const list = Array.isArray(entries) ? entries : [];
+  if (list.length === 0) return 0;
+  const cfg = settings || ensureSettings();
+  for (const log of list) {
+    if (!log) continue;
+    afterLogAppended(log, source, cfg);
+  }
+  return list.length;
 }
 
 function enqueueAnalysis(log, source) {
@@ -2144,7 +2170,7 @@ app.get('/api/demo', (req, res) => {
 
 // ─── 日志路由（已抽到 server/routes/logs.js）──────────────────────────────
 // logs 是下方的实时日志缓冲，ensureSettings 是配置读取，均通过工厂注入
-app.use(createLogsRouter({ logs, ensureSettings, saveLog, broadcast }));
+app.use(createLogsRouter({ logs, ensureSettings, saveLog, saveLogBatch, broadcast }));
 
 
 

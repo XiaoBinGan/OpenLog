@@ -215,6 +215,11 @@ router.post('/api/docker/:sourceId/:containerId/:op', async (req, res) => {
       case 'stop': result = await docker.stopContainer(sourceId, containerId, config); break;
       case 'restart': result = await docker.restartContainer(sourceId, containerId, config); break;
       case 'remove': result = await docker.removeContainer(sourceId, containerId, config); break;
+      // pause/unpause 原来只由后面那几条「同路径的 POST 专用路由」提供，而它们注册在
+      // 本通用路由之后 → 永远不可达（Express 按注册顺序匹配）。补进 switch 之后，
+      // 这两个操作才真正可用。
+      case 'pause': result = await docker.pauseContainer(sourceId, containerId, config); break;
+      case 'unpause': result = await docker.unpauseContainer(sourceId, containerId, config); break;
       default: return res.status(400).json({ error: '不支持的操作: ' + op });
     }
     // 容器状态变了：立刻失效列表缓存，下一次拉取拿到新状态
@@ -984,12 +989,11 @@ async function runDockerOp(req, res, opName, args = []) {
   }
 }
 
-router.post('/api/docker/:sourceId/:containerId/start',  (req, res) => runDockerOp(req, res, 'startContainer'));
-router.post('/api/docker/:sourceId/:containerId/stop',   (req, res) => runDockerOp(req, res, 'stopContainer'));
-router.post('/api/docker/:sourceId/:containerId/restart', (req, res) => runDockerOp(req, res, 'restartContainer'));
-router.post('/api/docker/:sourceId/:containerId/pause',  (req, res) => runDockerOp(req, res, 'pauseContainer'));
-router.post('/api/docker/:sourceId/:containerId/unpause',(req, res) => runDockerOp(req, res, 'unpauseContainer'));
-router.delete('/api/docker/:sourceId/:containerId',      (req, res) => runDockerOp(req, res, 'removeContainer'));
+// 删除容器：**只保留这一条**。
+// POST 版本（`/:sourceId/:containerId/remove`）与通用 `:op` 路由同路径且注册在其后，
+// 永远不可达，已删除；但 DELETE 是另一套方法匹配，不受通用路由影响，
+// 且 runDockerOp 里有 404/500 的细分（DOCKER_REMOVE_FAILED），必须留着。
+router.delete('/api/docker/:sourceId/:containerId', (req, res) => runDockerOp(req, res, 'removeContainer'));
 
   return router;
 }

@@ -244,7 +244,16 @@ export function broadcastLogShards(entries, broadcast, schedule = (fn) => setImm
   return Array.isArray(entries) ? entries.length : 0;
 }
 
-export default function createLogsRouter({ logs, ensureSettings, broadcast }) {
+export default function createLogsRouter({
+  logs,
+  ensureSettings,
+  broadcast,
+  /**
+   * 批量副作用入口（持久化 + ERROR 自动分析），由 server/index.js 注入。
+   * 缺省时 generate-sample 只写内存缓冲与广播 —— 老调用方（测试/嵌入）不需要改。
+   */
+  saveLogBatch,
+}) {
   const router = express.Router();
 
   // ─── 演示模式（OPENLOG_DEMO=1）───────────────────────────────────────
@@ -662,6 +671,19 @@ router.post('/api/logs/generate-sample', (req, res) => {
 
   // ① 批量入内存缓冲（一次 O(n) 覆盖，替代 N 次 unshift；上限 10000 不变）
   bulkPrependLogs(logs, entries);
+
+  // ①.5 补副作用：持久化 + ERROR 自动分析队列。
+  // v1.7.3 为了避开 O(n²) 绕过了 saveLog，副作用也一起丢了 —— 合成数据既不进库、
+  // 也不进分析队列，用这个接口验证持久化链路会看不到任何效果。
+  // 现在内存写入（上面那行，O(n)）与副作用（这里，逐条判据）解耦，两头都保住。
+  if (typeof saveLogBatch === 'function') {
+    try {
+      saveLogBatch(entries, { id: 'default', name: '演示数据', autoAnalysis: true });
+    } catch (err) {
+      // 副作用失败不能把演示接口打成 500：数据已经进了内存缓冲，前端能看到
+      console.warn(`[Logs] 演示数据的副作用处理失败：${errorMessage(err)}`);
+    }
+  }
 
   // ② 分片广播：仍是「一条一个 { type:'log', data: entry }」（前端契约不变），
   //    只是每 50 条之间让出一次事件循环。
