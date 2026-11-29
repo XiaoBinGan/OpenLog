@@ -27,6 +27,8 @@
 
 | 归档文件 | 镜像 | 镜像 ID | commit | 大小 | 归档时间 | SHA256 | 备注 | 位置 |
 |---|---|---|---|---|---|---|---|---|
+| `openlog-e3af23ac-20261129-153629.tar.gz` | `openlog:e3af23ac` | `-` | `e3af23ac` | 197M | 2026-11-29 15:36 | `f9d2f38e8f4e…` | 最新（linux/amd64）**v1.7.0 正式版**：K8s 观测/写操作、AI Infra 容量与足迹、回滚三缺陷、/usage 0.09s、AI Shell 与 MarkdownBody | 本地 + 离线包 |
+| `openlog-e3af23ac-20261129-153723.tar.gz` | `openlog:e3af23ac` | `-` | `e3af23ac` | 188M | 2026-11-29 15:37 | `33f3fa445fc1…` | 同上（linux/arm64） | 本地 + 离线包 |
 | `openlog-59ebc046-20261129-021212.tar.gz` | `openlog:59ebc046` | `fbce746a2819` | `59ebc046` | 197M | 2026-11-29 02:12 | `9d8fa5fb4a58…` | 最新（linux/amd64，**243 在线版本**）：助手正文统一 MarkdownBody（深色表格排版 + 净化） | 本地 + 离线包 |
 | `openlog-59ebc046-20261129-021235.tar.gz` | `openlog:59ebc046` | `fbce746a2819` | `59ebc046` | 188M | 2026-11-29 02:12 | `899ce8c761e9…` | 同上（linux/arm64） | 本地 + 离线包 |
 | `openlog-552f78b2-20261129-003035.tar.gz` | `openlog:552f78b2` | `7f1d09d7c194` | `552f78b2` | 197M | 2026-11-29 00:30 | `8c18a073f106…` | 最新（linux/amd64，**243 在线版本**）：AI Shell 长命令心跳 + 只读进程替换判定 + progress 文案 | 本地 + 离线包 |
