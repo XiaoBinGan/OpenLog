@@ -78,7 +78,18 @@ export function systemStatsToSamples(stats, opts = {}) {
   if (mem) {
     push('openlog_memory_total_bytes', {}, Number(mem.total), '内存总量（字节）');
     push('openlog_memory_used_bytes', {}, Number(mem.used), '已用内存（字节）');
-    push('openlog_memory_free_bytes', {}, Number(mem.free ?? mem.available), '空闲内存（字节）');
+    // 语义：free = 完全空闲；available = 可回收后可用。两个不是一回事，别混用。
+    const freeFinite = Number.isFinite(Number(mem.free));
+    const freeBytes = freeFinite ? Number(mem.free) : Number(mem.available);
+    if (Number.isFinite(freeBytes)) {
+      push('openlog_memory_free_bytes', {}, freeBytes, freeFinite ? '空闲内存（字节）' : '可用内存（字节，未采到 free）');
+    }
+    if (Number.isFinite(Number(mem.available))) {
+      push('openlog_memory_available_bytes', {}, Number(mem.available), '可用内存（可回收缓存后，字节）');
+    }
+    if (mem.basis) {
+      push('openlog_memory_basis', { basis: String(mem.basis) }, 1, '内存口径（available / legacy）');
+    }
     push('openlog_memory_usage_percent', {}, Number(mem.percent), '内存使用率（百分比）');
   }
 

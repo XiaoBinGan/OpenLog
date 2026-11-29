@@ -48,14 +48,14 @@ function LinkRow({ item, tone }: { item: import('./types').LinkedContainer; tone
   const kindLabel = EVIDENCE_LABEL[item.evidence?.kind] || item.evidence?.kind || '未知依据';
   return (
     <div className="flex items-start gap-1.5 max-w-full">
-      <span className="text-xs text-dark-600 flex-shrink-0 w-8 text-right">{isUp ? '上游' : '下游'}</span>
+      <span className="text-xs text-dark-400 flex-shrink-0 w-8 text-right">{isUp ? '上游' : '下游'}</span>
       <span className={`text-xs px-2 py-0.5 rounded border truncate max-w-[220px] flex-shrink-0 ${badge}`} title={name}>
         {name}
       </span>
       <span className="text-[11px] text-dark-500 min-w-0 break-words" title={item.evidence?.detail || ''}>
         {kindLabel}
         <span className={`ml-1 ${conf}`}>· {confText}</span>
-        {item.evidence?.detail ? <span className="text-dark-600"> — {item.evidence.detail}</span> : null}
+        {item.evidence?.detail ? <span className="text-dark-400"> — {item.evidence.detail}</span> : null}
       </span>
     </div>
   );
@@ -207,9 +207,14 @@ function DockerRow({
           <GripVertical className="w-4 h-4" />
         </div>
 
-        {/* Select */}
+        {/* Select —— UAT-07：这一页有 160+ 个 20×20 的纯图标按钮，
+            以前读屏只能读出「按钮」，完全不知道选的是哪台容器。
+            aria-pressed 让「已选 / 未选」也能被读出来（触控尺寸不在本轮范围）。 */}
         <button
           onClick={(e) => { e.preventDefault(); e.stopPropagation(); onToggleSelect(c._sourceId, c); }}
+          aria-label={`选择容器 ${c.names[0] || c.shortId}`}
+          aria-pressed={isSelected}
+          title={`选择容器 ${c.names[0] || c.shortId}`}
           className={`w-5 h-5 rounded border flex-shrink-0 flex items-center justify-center transition-colors ${
             isSelected
               ? 'bg-accent-500 border-accent-500 text-white'
@@ -246,9 +251,11 @@ function DockerRow({
             )}
           </div>
           <div className="flex items-center gap-3 mt-0.5">
-            <span className="text-xs text-dark-600 truncate max-w-[200px]">{c.image}</span>
-            <span className="text-xs text-dark-600">{c.status}</span>
-            <span className="text-xs text-dark-700">{c._sourceName}</span>
+            {/* UAT-06：truncate 有补偿 —— 悬停/读屏能拿到完整镜像名（可能是 sha256:…）；
+                UAT-12：这是元信息不是装饰，dark-600（2.5:1）提到 dark-400（≈4.6:1） */}
+            <span className="text-xs text-dark-400 truncate max-w-[200px]" title={c.image}>{c.image}</span>
+            <span className="text-xs text-dark-400" title={c.status}>{c.status}</span>
+            <span className="text-xs text-dark-700" title={c._sourceName}>{c._sourceName}</span>
           </div>
         </div>
 
@@ -320,6 +327,22 @@ function DockerRow({
       {/* Expanded: logs + trace */}
       {isExpanded && (
         <div className="border-t border-dark-800 w-full max-w-full overflow-hidden">
+          {/*
+            UAT-06：头部行里的镜像名是 `truncate max-w-[200px]`（sha256 摘要必然被截断），
+            展开后用 break-all 给出**完整值** —— 行列式布局 + 省略号之外还有一条能读到
+            完整镜像名的路。这里同时给出完整容器 ID：`docker rmi` / 排查告警都要用它。
+          */}
+          <div className="px-4 py-2 border-b border-dark-800" data-testid="docker-row-detail-meta">
+            <dl className="grid grid-cols-[auto,1fr] gap-x-3 gap-y-1 text-xs">
+              <dt className="text-dark-500">镜像</dt>
+              <dd className="text-dark-300 font-mono break-all" title={c.image}>{c.image}</dd>
+              <dt className="text-dark-500">容器 ID</dt>
+              <dd className="text-dark-300 font-mono break-all" title={c.id}>{c.id}</dd>
+              <dt className="text-dark-500">状态</dt>
+              <dd className="text-dark-300">{c.status}</dd>
+            </dl>
+          </div>
+
           {/* Trace */}
           {trace && (
             <div className="px-4 py-3 bg-dark-900/50 border-b border-dark-800 w-full max-w-full overflow-hidden">
@@ -338,7 +361,7 @@ function DockerRow({
 
                 {(trace.networkPeers || []).length > 0 && (
                   <div className="flex flex-wrap items-center gap-1 max-w-full">
-                    <span className="text-xs text-dark-600 flex-shrink-0">同网（无调用证据）:</span>
+                    <span className="text-xs text-dark-400 flex-shrink-0">同网（无调用证据）:</span>
                     {(trace.networkPeers || []).slice(0, 6).map(u => (
                       <span
                         key={u.id}
@@ -349,7 +372,7 @@ function DockerRow({
                       </span>
                     ))}
                     {(trace.networkPeers || []).length > 6 && (
-                      <span className="text-xs text-dark-600">…共 {trace.networkPeers.length} 台</span>
+                      <span className="text-xs text-dark-400">…共 {trace.networkPeers.length} 台</span>
                     )}
                     {(trace.stoppedPeerCount ?? 0) > 0 && (
                       <span className="text-xs text-dark-700" title="同网络里已退出的容器，不参与链路推断">
@@ -361,7 +384,7 @@ function DockerRow({
 
                 {/* 结果为空时要说清「查了什么」，而不是让用户去猜是不是坏了 */}
                 {(trace.upstream || []).length === 0 && (trace.downstream || []).length === 0 && (
-                  <div className="text-xs text-dark-600 space-y-0.5">
+                  <div className="text-xs text-dark-400 space-y-0.5">
                     <div>没检出上下游调用关系。</div>
                     <div className="text-dark-700">
                       已查：compose depends_on / --link / 环境变量里的地址（主机名、容器 IP、宿主机端口）· 参与推断 {trace.inspected ?? '?'} 台
@@ -377,15 +400,15 @@ function DockerRow({
 
           {/* Logs */}
           <div className="px-4 py-2 w-full max-w-full overflow-hidden">
-            <p className="text-xs text-dark-600 mb-2 flex items-center gap-1">
+            <p className="text-xs text-dark-400 mb-2 flex items-center gap-1">
               <Terminal className="w-3 h-3" /> 最近日志
               {logsLoading && <Loader className="w-3 h-3 animate-spin ml-1" />}
             </p>
             <div className="max-h-60 overflow-y-auto space-y-0.5 overflow-x-hidden w-full max-w-full">
               {logsLoading ? (
-                <div className="text-xs text-dark-600 py-2">加载中...</div>
+                <div className="text-xs text-dark-400 py-2">加载中...</div>
               ) : logs.length === 0 ? (
-                <div className="text-xs text-dark-600 py-2">无日志</div>
+                <div className="text-xs text-dark-400 py-2">无日志</div>
               ) : logs.slice(-30).map((l, i) => (
                 <div key={i} className="flex items-center gap-2 text-xs font-mono py-0.5 w-full max-w-full min-w-0 overflow-hidden">
                   <span className="text-dark-700 flex-shrink-0 w-36 select-none">{l.timestamp?.slice(0, 19) || '-'}</span>

@@ -206,10 +206,15 @@ export function topTables(tables: DbTableStat[] | undefined, limit = 10): DbTabl
   return sorted.slice(0, max);
 }
 
-const BYTE_UNITS = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+const BYTE_UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
 
 /**
- * 人类可读的体积（1024 进制，小数点后 1 位：1536 → '1.5 KB'）。
+ * 人类可读的体积（1024 进制，小数点后 1 位：1536 → '1.5 KiB'）。
+ *
+ * 单位必须是二进制（UAT-08）：除数就是 1024，标 `KB/MB/GB` 会把 1024 进制
+ * 冒充成十进制 —— 243 上「118.84 GB」其实是 118.84 GiB，和其它工具对不上。
+ * 只改单位名，数值与格式保持原样。
+ *
  * @param bytes 字节数；null/undefined/NaN/负数 一律 '—'（读不到 ≠ 0 字节）
  * @returns 带单位的字符串
  */

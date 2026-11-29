@@ -14,13 +14,20 @@ import {
   Server,
   Monitor,
   FolderOpen,
-  File
+  File,
+  Palette
 } from 'lucide-react';
 import { useDevice } from '../contexts/DeviceContext';
 import { useRemote } from '../contexts/RemoteContext';
 import type { Log } from '../types';
 import { withWsToken, wsProtocols } from '../api/auth';
 import { apiFetch } from '../api/client';
+import {
+  ansiToHtml,
+  readAnsiColorPreference,
+  stripAnsi,
+  writeAnsiColorPreference,
+} from '../utils/ansi';
 
 const LEVELS = ['INFO', 'WARN', 'WARNING', 'ERROR', 'DEBUG', 'TRACE', 'FATAL'];
 
@@ -114,6 +121,19 @@ export default function Logs() {
   const [search, setSearch] = useState('');
   const [levelFilter, setLevelFilter] = useState<string>('');
   const [autoRefresh, setAutoRefresh] = useState(true);
+  /**
+   * 「显示颜色」开关（UAT-04）。
+   *
+   * 243 实测：`/api/logs` 拉 86 条、**13 条**含 `\x1b[`，页面把转义序列原样渲染成
+   * `␛[2m2026-11-29T23:20:40…␛[0m ␛[33m WARN␛[0m` —— 变乱码的恰好是最需要看清的
+   * WARN/ERROR（Go slog / Spring Boot 的彩色日志）。
+   *
+   * 默认**关**（纯文本）：纯净优先，不让 15% 的彩色行毁掉另外 85% 的可读性。
+   * 打开后走 `ansiToHtml()`——它返回的是**已过 sanitizeHtml 的 HTML**，所以这里的
+   * `dangerouslySetInnerHTML` 与 ShellTerminal 用的是同一条安全路径。
+   * 选择存 localStorage（`openlog_logs_ansi_colors`），刷新/换页后保持。
+   */
+  const [showAnsiColors, setShowAnsiColors] = useState<boolean>(() => readAnsiColorPreference());
   const wsRef = useRef<WebSocket | null>(null);
   // 防抖定时器句柄：依赖变化 / 卸载时必须清掉，不留悬挂的 setTimeout。
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -387,6 +407,44 @@ export default function Logs() {
     if (e.key === 'Enter') handleRefresh();
   };
 
+  /**
+   * 切换「显示颜色」：状态与 localStorage 一次写清（不放进 setState 的 updater 里，
+   * 那个函数在 StrictMode 下会被调用两次，副作用不该写在那儿）。
+   */
+  const toggleAnsiColors = () => {
+    const next = !showAnsiColors;
+    setShowAnsiColors(next);
+    writeAnsiColorPreference(next);
+  };
+
+  /**
+   * 渲染一行日志正文。
+   *
+   * - 开关**关**（默认）：`stripAnsi()` 后的纯文本。走 React 的文本节点，
+   *   连 HTML 都不碰 —— 日志里的 `<` `>` 天然安全。
+   * - 开关**开**：`ansiToHtml()` 的已净化 HTML，彩色显示。
+   *
+   * 两条路径都带 `data-testid="log-message"`，测试与「定位到某一行」的排障脚本
+   * 都能稳定拿到正文节点。
+   */
+  const renderLogMessage = (message: string) => {
+    if (showAnsiColors) {
+      return (
+        <p
+          data-testid="log-message"
+          // ansiToHtml 的返回值已过 sanitizeHtml（见 utils/ansi.ts）
+          dangerouslySetInnerHTML={{ __html: ansiToHtml(message) }}
+          className="text-dark-300 font-mono text-sm break-all"
+        />
+      );
+    }
+    return (
+      <p data-testid="log-message" className="text-dark-300 font-mono text-sm break-all">
+        {stripAnsi(message)}
+      </p>
+    );
+  };
+
   const getLevelIcon = (level: string) => {
     switch (level) {
       case 'ERROR': case 'FATAL': return <AlertCircle className="w-4 h-4" />;
@@ -567,6 +625,26 @@ export default function Logs() {
           刷新
         </button>
 
+        {/*
+          * 「显示颜色」（UAT-04）：默认关 —— 页面上出现的是剥离 `\x1b[` 之后的纯文本。
+          * 打开后按 ANSI 的 SGR 颜色码渲染成彩色 span（`ansiToHtml`，已净化）。
+          * 状态存 localStorage，刷新/换页后保持；aria-pressed 让读屏用户也知道当前状态。
+          */}
+        <button
+          type="button"
+          onClick={toggleAnsiColors}
+          data-testid="logs-ansi-toggle"
+          aria-pressed={showAnsiColors ? 'true' : 'false'}
+          title={showAnsiColors
+            ? '当前：彩色显示（按日志自带的 ANSI 颜色渲染）。点击切换为纯文本'
+            : '当前：纯文本（已剥离 ANSI 转义序列）。点击按日志自带的颜色渲染'}
+          className={`px-4 py-2 rounded-lg transition-colors flex items-center gap-2 ${
+            showAnsiColors ? 'bg-accent-500/20 text-accent-400' : 'bg-dark-800 text-dark-300 hover:bg-dark-700'
+          }`}
+        >
+          <Palette className="w-4 h-4" /> 显示颜色
+        </button>
+
         {/* Auto Refresh - local only */}
         {!isRemote && (
           <button onClick={() => setAutoRefresh(!autoRefresh)}
@@ -645,7 +723,7 @@ export default function Logs() {
                           {log.level}
                         </span>
                         <div className="flex-1 min-w-0">
-                          <p className="text-dark-300 font-mono text-sm break-all">{log.message}</p>
+                          {renderLogMessage(log.message)}
                           {log.source && <p className="text-xs text-dark-500 mt-1">{log.source}</p>}
                         </div>
                       </div>

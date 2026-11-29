@@ -238,9 +238,15 @@ export function formatQps(qps: number): string {
 }
 
 /**
- * 字节格式化：`null → '—'`、`1024 → '1.0KB'`、`0 → '0B'`。
- * `approxBytes` 在 SQLite 下拿不到（null），这里必须给占位符而不是 "0KB"，
+ * 字节格式化：`null → '—'`、`1024 → '1.0KiB'`、`0 → '0B'`。
+ * `approxBytes` 在 SQLite 下拿不到（null），这里必须给占位符而不是 "0KiB"，
  * 否则看起来像「存储是空的」而其实只是「算不出来」。
+ *
+ * 单位说明（UAT-08）：除法是 `bytes / 1024^n`，所以标的必须是**二进制**单位
+ * （KiB/MiB/GiB/TiB/PiB）。以前写 `KB/MB/GB` 是把 1024 进制冒充成 1000 进制：
+ * 243 上显示「118.84 GB」，实际是 118.84 **GiB**（≈127.6 GB）——同一台机器在
+ * 别的面板里对不上账，用户会以为统计错了。只改单位名，1024 的除法和保留 1 位
+ * 小数的格式都不变（`0B`/`512B` 这种小于 1 KiB 的仍是字节数，没有歧义）。
  *
  * @param bytes 字节数，可为 null
  * @returns 人类可读的大小
@@ -249,7 +255,7 @@ export function formatBytes(bytes: number | null): string {
   if (bytes === null || bytes === undefined) return '—';
   if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '—';
   if (bytes < 1024) return `${Math.round(bytes)}B`;
-  const units = ['KB', 'MB', 'GB', 'TB', 'PB'];
+  const units = ['KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
   let value = bytes / 1024;
   let unit = 0;
   while (value >= 1024 && unit < units.length - 1) {

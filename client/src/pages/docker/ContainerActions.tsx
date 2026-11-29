@@ -72,7 +72,13 @@ function ContainerActions({
       {/* 启停 */}
       {c.state === 'running' ? (
         <button
-          onClick={(e) => { e.preventDefault(); e.stopPropagation(); onDoOp(c._sourceId, c.id, 'stop', `${c._sourceId}:${c.id}:stop`); }}
+          onClick={(e) => { e.preventDefault(); e.stopPropagation();
+            // UAT-03：停止会让监控中断（openlog 自己也在容器里，停错就是全站失联），
+            // 必须二次确认；确认口径与下面的「删除」保持一致（同一个 confirm()，不新造 modal）。
+            if (confirm(`确定停止容器 "${c.names[0] || c.shortId}"？监控将中断，直到手动启动。`)) {
+              onDoOp(c._sourceId, c.id, 'stop', `${c._sourceId}:${c.id}:stop`);
+            }
+          }}
           disabled={opStop}
           className="group/btn relative p-1.5 rounded-lg hover:bg-dark-700 text-dark-500 hover:text-yellow-400 transition-colors"
           title="停止容器"
@@ -100,7 +106,12 @@ function ContainerActions({
 
       {/* 重启 */}
       <button
-        onClick={(e) => { e.preventDefault(); e.stopPropagation(); onDoOp(c._sourceId, c.id, 'restart', `${c._sourceId}:${c.id}:restart`); }}
+        onClick={(e) => { e.preventDefault(); e.stopPropagation();
+          // UAT-03：重启期间服务短暂不可用，点一下就走会让人以为「按钮没反应」。
+          if (confirm(`确定重启容器 "${c.names[0] || c.shortId}"？期间约 5-10 秒不可用。`)) {
+            onDoOp(c._sourceId, c.id, 'restart', `${c._sourceId}:${c.id}:restart`);
+          }
+        }}
         disabled={opRestart}
         className="group/btn relative p-1.5 rounded-lg hover:bg-dark-700 text-dark-500 hover:text-blue-400 transition-colors"
         title="重启容器"

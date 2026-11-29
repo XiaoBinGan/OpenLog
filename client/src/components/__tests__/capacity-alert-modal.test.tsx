@@ -194,7 +194,7 @@ describe('恶化才提前弹，但有 10 分钟最小间隔', () => {
 });
 
 describe('关闭出口：两个按钮 + Esc 都写 snooze', () => {
-  it('「稍后提醒」也写 snooze，并把 until 交给 onSnooze', async () => {
+  it('「稍后提醒」也写 snooze，并把 until 交给 onSnooze（UAT-10：15 分钟，不是 60）', async () => {
     const onSnooze = vi.fn();
     await mount({ capacityAlerts: [mem(95.5, 'critical')], onSnooze });
     await click('capacity-alert-snooze');
@@ -203,7 +203,8 @@ describe('关闭出口：两个按钮 + Esc 都写 snooze', () => {
     expect(onSnooze).toHaveBeenCalledTimes(1);
     const [alerts, until] = onSnooze.mock.calls[0];
     expect((alerts as CapacityAlert[]).map((a) => a.key)).toEqual(['memory']);
-    expect(until).toBe(T0 + 60 * MIN);
+    // 「稍后提醒」比「我知道了」更短：默认 15 分钟（详细对比见 capacity-alert-snooze-split.test.tsx）
+    expect(until).toBe(T0 + 15 * MIN);
   });
 
   it('Esc 可关闭（焦点停主按钮但不会困死在弹窗里）', async () => {

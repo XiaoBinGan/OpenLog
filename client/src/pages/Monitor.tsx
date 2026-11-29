@@ -42,7 +42,9 @@ import type { MonitorStats, MonitorHistory } from '../types';
 export const formatBytes = (bytes: number) => {
   if (!bytes || bytes === 0 || isNaN(bytes)) return '0 B';
   const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
+  // 除数是 1024，单位就必须是 KiB/MiB/GiB/TiB（UAT-08：标成 GB 会在与
+  // `df -H` / `free -g` 对账时差 7%）
+  const sizes = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
   const i = Math.floor(Math.log(bytes) / Math.log(k));
   return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
 };

@@ -31,7 +31,7 @@ import { dedupeDisks } from './disk-utils.js';
 import { applyPatrolResults } from './patrol-cache.js';
 import gpuRouter from './routes/gpu.js';
 import skillsRouter from './routes/skills.js';
-import createMonitorRouter, { collectSystemStats, createStatsCache } from './routes/monitor.js';
+import createMonitorRouter, { collectSystemStats, createStatsCache, memorySnapshot } from './routes/monitor.js';
 import {
   LOCAL_DEVICE_KEY,
   capacitySettingsForDevice,
@@ -1846,7 +1846,9 @@ function startMonitor() {
       const stats = {
         timestamp: new Date().toISOString(),
         cpu: cpu.currentLoad || 0,
-        memory: mem.total > 0 ? (mem.used / mem.total) * 100 : 0,
+        // 与 /api/monitor/stats 同一口径（total - available）。
+        // 不同口径会让「卡片 71%、历史曲线 94.7%」自相矛盾，比不改更糟。
+        memory: memorySnapshot(mem).percent,
         disk: disks.map(d => ({
           name: d.mount,
           used: d.used,
@@ -2669,7 +2671,18 @@ async function executeAssistantTool(name, args, hooks = {}) {
         } catch {}
         return {
           cpu: { load: cpu.currentLoad || 0 },
-          memory: { used: mem.used || 0, total: mem.total || 1, free: mem.free || 0, usePercent: mem.total > 0 ? ((mem.used / mem.total) * 100).toFixed(1) : 0 },
+          memory: (() => {
+            const snap = memorySnapshot(mem);
+            return {
+              used: snap.used,
+              total: snap.total,
+              free: snap.free,
+              available: snap.available,
+              usePercent: snap.percent.toFixed(1),
+              // 口径要一起给模型：否则它会把「94.7%」当成真占用去建议清理内存
+              basis: snap.basis,
+            };
+          })(),
           disk: dedupeDisks(disksData.map(d => ({ name: d.fs, used: d.used, total: d.size, usePercent: d.use }))),
           network: (network || []).slice(0, 3).map(n => ({ iface: n.iface, rx: n.rx_sec, tx: n.tx_sec })),
           processes: (processes?.list || []).slice(0, 10).map(p => ({ pid: p.pid, name: p.name, cpu: p.cpu, mem: p.mem })),

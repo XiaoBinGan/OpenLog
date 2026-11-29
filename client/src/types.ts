@@ -97,10 +97,31 @@ export interface MonitorStats {
     load: number;
     cores: number[];
   };
+  /**
+   * 内存（**可用内存口径**，宿主视角）。
+   *
+   * 服务端 `used = total - available`（`si.mem().available`，已扣掉可回收的
+   * buff/cache）；`percent = used / total`。旧实现用的是 `si.mem().used`
+   * （= total - free），把 page cache 算成已用，243 上会虚高到 94.7%
+   * 而实际还有 36 GiB 可用。
+   *
+   * `available` 缺失/为 0 时服务端回退旧口径，并标 `basis: 'legacy'`，
+   * 此时 `available` 为 `null`（"未知"，不是 0）。cgroup `--memory` 限额场景
+   * 不在这个口径内，见 `server/routes/monitor.js#memorySnapshot` 注释。
+   */
   memory: {
+    /** total - available（legacy 回退时为 total - free） */
     used: number;
     total: number;
     free: number;
+    /** 保留 1 位小数；used / total * 100 */
+    percent?: number;
+    /** `si.mem().available`；不可用时 null */
+    available?: number | null;
+    /** `si.mem().buffcache`（可回收，仅展示）；不可用时 null */
+    cached?: number | null;
+    /** 本轮的百分比口径 */
+    basis?: 'available' | 'legacy';
   };
   disk: {
     name: string;

@@ -24,8 +24,9 @@ export const DEFAULT_CAPACITY_THRESHOLDS = Object.freeze({
  * 按设备覆盖阈值（capacityAlertOverrides）
  * ══════════════════════════════════════════════════════════════
  * 为什么要有这一层：全局两个数（90 / 80）对不同机器不可能同时合适。
- * 243 那台 125G 物理机常年 95%，用 90 就是每轮轮询都刷；一台 24G 开发机
- * 95% 才是真的危险，用 90 又太晚。所以策略要能按设备分别调。
+ * 一台跑满缓存的 125G 物理机（新口径下 available 还剩 ~36G 时约 71%），用 90
+ * 可能永远看不到告警；一台 24G 开发机 90% 才是真的危险（随时 OOM），用 90 又太晚。
+ * 所以策略要能按设备分别调。
  *
  * 键的口径必须与前端 `client/src/utils/monitorSnapshot.ts` 的
  * `monitorDeviceKey()` 一致：本机是 `'local'`，远程是 `'remote:<serverId>'`。
@@ -214,7 +215,11 @@ export function alertKey(kind, name) {
  * 因为调用方有的拿得到 options，有的只有一个 input 字面量。
  *
  * @param {object} input
- * @param {number} input.memoryPercent 内存使用率（0-100）
+ * @param {number} input.memoryPercent 内存使用率（0-100），口径必须是
+ *   `(total - available) / total`（可用内存口径，宿主视角；由
+ *   `routes/monitor.js#memorySnapshot` 计算，`available` 不可用时回退
+ *   `(total - free) / total`）。不要传 systeminformation 的 `used / total` ——
+ *   那是 `(total - free) / total`，会把可回收的 page cache 算成已用。
  * @param {Array<{name?: string, usePercent?: number, used?: number, total?: number}>} input.disks
  * @param {string} [input.deviceKey] 本次采样的设备标识
  * @param {object} [input.overrides] capacityAlertOverrides

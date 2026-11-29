@@ -41,7 +41,7 @@ describe('validateImageFile', () => {
   it('超过单张上限被拒，错误里带可读体积', () => {
     const r = validateImageFile({ type: 'image/png', size: MAX_SOURCE_BYTES + 1 });
     expect(r.ok).toBe(false);
-    expect(r.ok === false && r.error).toContain('MB');
+    expect(r.ok === false && r.error).toContain('MiB');  // UAT-08：1024 进制就该叫 MiB
   });
 
   it('已达数量上限时继续拒', () => {
@@ -165,7 +165,7 @@ describe('contentText', () => {
 describe('formatBytes', () => {
   it('按大小选单位', () => {
     expect(formatBytes(512)).toBe('512B');
-    expect(formatBytes(2048)).toBe('2KB');
-    expect(formatBytes(3 * 1024 * 1024)).toBe('3.0MB');
+    expect(formatBytes(2048)).toBe('2KiB');
+    expect(formatBytes(3 * 1024 * 1024)).toBe('3.0MiB');
   });
 });

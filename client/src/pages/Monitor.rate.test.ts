@@ -20,10 +20,10 @@ describe('formatRate —— null 是「首次采样」，不是 0', () => {
   it('真实速率才做单位换算（bytes/s）', () => {
     expect(formatRate(0)).toBe('0 B/s');
     expect(formatRate(512)).toBe('512 B/s');
-    expect(formatRate(1024)).toBe('1 KB/s');
-    expect(formatRate(2048)).toBe('2 KB/s');
-    // 69448299 只有在确认是「每秒」之后才允许显示成 MB/s（此时是 66.23 MB/s）
-    expect(formatRate(69448299)).toBe('66.23 MB/s');
+    expect(formatRate(1024)).toBe('1 KiB/s');
+    expect(formatRate(2048)).toBe('2 KiB/s');
+    // 69448299 只有在确认是「每秒」之后才允许做单位换算（此时是 66.23 MiB/s）
+    expect(formatRate(69448299)).toBe('66.23 MiB/s');
   });
 
   it('NaN / 负数 → 未知（不输出 NaN MB/s 之类的脏数据）', () => {
@@ -35,8 +35,8 @@ describe('formatRate —— null 是「首次采样」，不是 0', () => {
 describe('formatBytes —— 累计字节仍按容量格式化（磁盘/内存用）', () => {
   it('0 / undefined 仍是 0 B（这个函数不负责速率语义）', () => {
     expect(formatBytes(0)).toBe('0 B');
-    expect(formatBytes(2048)).toBe('2 KB');
-    expect(formatBytes(69448299)).toBe('66.23 MB');
+    expect(formatBytes(2048)).toBe('2 KiB');
+    expect(formatBytes(69448299)).toBe('66.23 MiB');
   });
 });
 

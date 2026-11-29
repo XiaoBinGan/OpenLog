@@ -248,19 +248,19 @@ describe('formatQps', () => {
 });
 
 describe('formatBytes', () => {
-  it('null / 0 / 各量级', () => {
+  it('null / 0 / 各量级（UAT-08：1024 进制 → KiB/MiB/GiB/TiB）', () => {
     expect(formatBytes(null)).toBe('—');
     expect(formatBytes(0)).toBe('0B');
     expect(formatBytes(512)).toBe('512B');
-    expect(formatBytes(1024)).toBe('1.0KB');
-    expect(formatBytes(1536)).toBe('1.5KB');
-    expect(formatBytes(1024 * 1024)).toBe('1.0MB');
-    expect(formatBytes(1024 ** 3)).toBe('1.0GB');
-    expect(formatBytes(1024 ** 4)).toBe('1.0TB');
+    expect(formatBytes(1024)).toBe('1.0KiB');
+    expect(formatBytes(1536)).toBe('1.5KiB');
+    expect(formatBytes(1024 * 1024)).toBe('1.0MiB');
+    expect(formatBytes(1024 ** 3)).toBe('1.0GiB');
+    expect(formatBytes(1024 ** 4)).toBe('1.0TiB');
   });
 
   it('大数与非法值', () => {
-    expect(formatBytes(1024 ** 5 * 3)).toBe('3.0PB'); // PB 是最后一档，不再进位
+    expect(formatBytes(1024 ** 5 * 3)).toBe('3.0PiB'); // PiB 是最后一档，不再进位
     expect(formatBytes(NaN)).toBe('—');
     expect(formatBytes(-1)).toBe('—');
   });

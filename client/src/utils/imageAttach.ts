@@ -137,9 +137,11 @@ export function contentText(content: unknown): string {
 /** 人类可读的字节数 */
 export function formatBytes(bytes: unknown) {
   const n = Number(bytes) || 0;
+  // 除数是 1024（二进制），单位名就必须是 KiB/MiB —— 标成 KB/MB 会让「图片上限 5MB」
+  // 与实际挡下的 5×1024×1024 字节对不上（UAT-08）。
   if (n < 1024) return `${n}B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)}KB`;
-  return `${(n / 1024 / 1024).toFixed(1)}MB`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)}KiB`;
+  return `${(n / 1024 / 1024).toFixed(1)}MiB`;
 }
 
 /**

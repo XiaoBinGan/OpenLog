@@ -131,7 +131,12 @@ export function demoLocalStats() {
       used: Math.round(used),
       total,
       free: Math.round(total - used),
+      // 演示数据也要带口径字段：真实接口现在是 total - available，
+      // demo 少了 available/basis 会让前端在演示环境永远走不到「新口径」分支。
+      available: Math.round(Math.max(0, total - used)),
+      cached: 0,
       percent: round1((used / total) * 100),
+      basis: 'available',
     },
     // 两块盘：系统盘 / + 数据盘 /data（vLLM 权重与日志都在 /data）
     disk: [

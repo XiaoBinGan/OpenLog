@@ -187,12 +187,12 @@ describe('topTables', () => {
 
 // ─── formatBytes ────────────────────────────────────────────────────────────
 describe('formatBytes', () => {
-  it('字节 / KB / MB / GB 按 1024 进制', () => {
+  it('字节 / KiB / MiB / GiB 按 1024 进制（UAT-08：单位名必须是二进制）', () => {
     expect(formatBytes(0)).toBe('0 B');
     expect(formatBytes(512)).toBe('512 B');
-    expect(formatBytes(1536)).toBe('1.5 KB');
-    expect(formatBytes(1024 * 1024 * 3)).toBe('3.0 MB');
-    expect(formatBytes(1024 ** 3 * 2.5)).toBe('2.5 GB');
+    expect(formatBytes(1536)).toBe('1.5 KiB');
+    expect(formatBytes(1024 * 1024 * 3)).toBe('3.0 MiB');
+    expect(formatBytes(1024 ** 3 * 2.5)).toBe('2.5 GiB');
   });
 
   it('null / undefined / NaN / 负数 一律 —（读不到 ≠ 0 字节）', () => {

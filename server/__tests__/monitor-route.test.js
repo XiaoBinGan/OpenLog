@@ -67,8 +67,10 @@ describe('GET /api/monitor/stats', () => {
       process.env.NODE_ENV = prev;
       expect(r.status).toBe(200);
       expect(b.cpu).toEqual({ load: 12.5, cores: [10, 15] });
-      // percent 是本轮新增的（容量告警要用），2e9/8e9 = 25%
-      expect(b.memory).toEqual({ used: 2e9, total: 8e9, free: 6e9, percent: 25 });
+      // percent 是容量告警要用的；本桩没给 available → 回退旧口径
+      // used = total - free = 2e9，2e9/8e9 = 25%，并标 basis: 'legacy'。
+      // 新口径（used = total - available）的用例见 memory-basis.test.js。
+      expect(b.memory).toMatchObject({ used: 2e9, total: 8e9, free: 6e9, percent: 25, basis: 'legacy', available: null });
       // 容量告警：25% 内存 / 25% 磁盘都远低于阈值 90/80 → 空数组
       expect(b.capacityAlerts).toEqual([]);
       expect(b.capacityThresholds).toEqual({ memoryPercent: 90, diskPercent: 80 });

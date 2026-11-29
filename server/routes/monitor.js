@@ -67,6 +67,86 @@ function serverErrorBody(err, code, error) {
   return body;
 }
 
+/* ─────────────────────── 内存口径：可用内存（UAT-01 / P1） ─────────────────────── */
+
+/**
+ * 把 `si.mem()` 的原始字段折算成**可用内存口径**的内存卡片数据。
+ *
+ * 为什么不再直接用 `mem.used`：
+ * systeminformation 的 `used = total - free`（只扣 MemFree），把内核可以随时
+ * 回收的 page cache / SReclaimable 也算成"已用"。243 生产实测同一时刻：
+ *
+ *   si.mem().used / total  → 118.84 / 125.56 GB = 94.7%   ← 旧口径，假的
+ *   free -h                → used 71Gi、buff/cache 47Gi、available 36Gi
+ *   /proc/meminfo          → MemAvailable 36.4Gi
+ *
+ * 94.7% 会让每个新会话弹出「资源即将耗尽」的全屏遮罩，运维跑去清一台还有
+ * 36 GiB 可用的机器；1000 台规模下带缓存负载的机器长期"超标"，告警失去意义。
+ *
+ * 新口径：
+ *   used    = total - available        （available = MemAvailable，已扣除不可回收部分）
+ *   percent = used / total * 100
+ *   cached  = buffcache                （buff/cache，可回收，只作展示，不参与 used）
+ *
+ * **这是宿主视角**：`/proc/meminfo` 的 MemAvailable 是整机的，不按 cgroup 隔离。
+ * 若将来把 OpenLog 跑在带 `--memory` 限制的容器里，available 不反映 cgroup 限额
+ * （容器内也能看到宿主的 MemAvailable），届时要改成读
+ * `memory.max` / `memory.current`（v2）或 `memory.stat` 里的 `inactive_file` 折算。
+ * 不要假装这个口径是通用的。
+ *
+ * 回退：`available` 缺失 / 非有限 / `<= 0`（部分老内核、某些容器、Windows/macOS
+ * 的差异实现都可能没有）时退回旧口径 `used = total - free`，并标
+ * `basis: 'legacy'`，`available` 置 null（**不是 0** —— 0 会被前端误读成
+ * 「一点可用内存都没有」）。任何分支都不产生 NaN、也不算出 0%。
+ *
+ * @param {object} mem `si.mem()` 的返回值（字段可能缺失）
+ * @returns {{used: number, total: number, free: number, available: number|null,
+ *   cached: number|null, percent: number, basis: 'available'|'legacy', percentRaw: number}}
+ */
+export function memorySnapshot(mem) {
+  const src = mem && typeof mem === 'object' ? mem : {};
+  const finite = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  };
+
+  const totalRaw = finite(src.total);
+  // total 缺失/为 0 时用 1 兜底：与旧实现一致，且保证 percent 不是 NaN/Infinity。
+  // 但「不知道 total」时任何百分比都是编的（total-free 会算出 100%），
+  // 所以这种输入统一返回 0% + legacy，让前端知道这轮没有可信数值。
+  const totalValid = totalRaw !== null && totalRaw > 0;
+  const total = totalValid ? totalRaw : 1;
+
+  const freeRaw = finite(src.free);
+  const free = freeRaw !== null && freeRaw >= 0 ? Math.min(freeRaw, total) : 0;
+
+  const buffRaw = finite(src.buffcache);
+  // buffcache 只作展示，取不到就是 null（"未知"），不要伪造 0
+  const cached = buffRaw !== null && buffRaw >= 0 ? buffRaw : null;
+
+  const availRaw = finite(src.available);
+  const hasAvailable = totalValid && availRaw !== null && availRaw > 0;
+  const available = hasAvailable ? Math.min(availRaw, total) : null;
+
+  const clampByte = (n) => Math.min(total, Math.max(0, n));
+  const used = !totalValid
+    ? 0
+    : clampByte(hasAvailable ? total - available : total - free);
+  const percentRaw = totalValid ? (used / total) * 100 : 0;
+
+  return {
+    used,
+    total,
+    free,
+    available,
+    cached,
+    percent: Math.round(percentRaw * 10) / 10,
+    basis: hasAvailable ? 'available' : 'legacy',
+    // 未四舍五入的百分比：容量告警用这个判，避免 90.04% 被舍成 90.0 漏报
+    percentRaw,
+  };
+}
+
 /** 本机 nvidia-smi。不在 PATH 或无 GPU 时返回 []。 */
 function readLocalGpus() {
   try {
@@ -121,7 +201,9 @@ export async function collectSystemStats(opts = {}) {
     if (viaSsh.length > 0) gpus = viaSsh;
   }
 
-  const memoryPercent = mem.total > 0 ? (mem.used / mem.total) * 100 : 0;
+  // 内存走「可用内存」口径（见 memorySnapshot 注释）。percentRaw 只给告警判定，
+  // 不进响应体；响应体里的 memory.percent 是保留 1 位小数的同一个值。
+  const { percentRaw: memoryPercent, ...memory } = memorySnapshot(mem);
   const diskList = dedupeDisks(disks.map((d) => ({ name: d.fs, used: d.used, total: d.size, usePercent: d.use })));
 
   // 容量告警：服务端**无条件如实报告**，不在这里记「提醒过没有」。
@@ -138,12 +220,14 @@ export async function collectSystemStats(opts = {}) {
 
   return {
     cpu: { load: cpu.currentLoad || 0, cores: cpu.cpus.map((c) => c.load) },
-    memory: {
-      used: mem.used || 0,
-      total: mem.total || 1,
-      free: mem.free || 0,
-      percent: Math.round(memoryPercent * 10) / 10,
-    },
+    // 口径 = 可用内存（宿主视角，非 cgroup 视角）：
+    //   used      total - available，available 不可用时回退 total - free
+    //   percent   used / total
+    //   available si.mem().available（可回收的 buff/cache 已扣掉）；legacy 回退时为 null
+    //   cached    si.mem().buffcache（可回收，仅展示，不计入 used）
+    //   basis     'available' | 'legacy'，让前端/排障能看出这一轮用的是哪套口径
+    // 既有字段（used/total/free/percent）名字不变，语义按新口径。
+    memory,
     // 容器里同一块盘会被 bind mount 重复列出（T4 上 /dev/sda3 出现过 6 次），
     // 不去重的话前端把 6 条加起来会显示 476.9%。这里统一收敛成"一块盘一条"。
     disk: diskList,

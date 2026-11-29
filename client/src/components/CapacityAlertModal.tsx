@@ -39,6 +39,20 @@ const POLL_MS = 60_000;
 /** 每秒重算一次"抑制是否到期 / 是不是又恶化了"，不然要等下一轮轮询才重弹。 */
 const TICK_MS = 1_000;
 
+/**
+ * 「稍后提醒」的时长上限（UAT-10）：15 分钟。
+ *
+ * 修复前两个出口**完全等价** —— 都写 `capacitySnoozeMinutes`（默认 60），
+ * 差别只剩一个没人用的回调。用户点「稍后提醒」的意思是「我马上回来，等下再提醒我」，
+ * 结果和「我知道了」一样静音一小时：等于把「等一下」做成了「一小时后再说」，
+ * 磁盘真的写满时最后一次提醒早就滑过去了。
+ *
+ * 现在：「我知道了」= 完整 snooze（默认 60 分钟，尊重服务端/设置里的
+ * `capacitySnoozeMinutes`）；「稍后提醒」= `min(15, snoozeMinutes)`
+ * （配置本来就短于 15 分钟时不再拉长，按用户配置来）。
+ */
+const SHORT_SNOOZE_MAX_MINUTES = 15;
+
 interface MonitorStatsLite {
   capacityAlerts?: CapacityAlert[];
   capacitySnoozeMinutes?: number;
@@ -55,7 +69,7 @@ export interface CapacityAlertModalProps {
   capacitySnoozeMinutes?: number;
   /** 点了「我知道了」或按了 Esc */
   onAcknowledge?: (alerts: CapacityAlert[]) => void;
-  /** 点了「稍后提醒」；until 是抑制到期时间戳 */
+  /** 点了「稍后提醒」；until 是抑制到期时间戳（= 点击时刻 + 更短的提醒间隔） */
   onSnooze?: (alerts: CapacityAlert[], until: number) => void;
   /** 关掉内置轮询（宿主自己供给数据时用） */
   autoPoll?: boolean;
@@ -130,25 +144,40 @@ export default function CapacityAlertModal({
   const alerts = controlled ? capacityAlerts : polledAlerts;
   const loaded = controlled || polledReady;
   const snoozeMinutes = normalizeMinutes(capacitySnoozeMinutes ?? serverSnoozeMinutes);
+  /**
+   * 两个出口的时长（UAT-10）：
+   *   「我知道了」= snoozeMinutes（默认 60，可由 props / 服务端配置）；
+   *   「稍后提醒」= min(15, snoozeMinutes) —— 默认 15 分钟，配置更短就跟着更短，
+   *   绝不被拉长（用户的「稍后」不该比「知道了」更久）。
+   */
+  const ackSnoozeMinutes = snoozeMinutes;
+  const shortSnoozeMinutes = Math.min(SHORT_SNOOZE_MAX_MINUTES, snoozeMinutes);
 
   const visible = useMemo(
     () => visibleAlertsV2(alerts, store, now),
     [alerts, store, now],
   );
 
-  /** 关闭（所有出口都走这里，保证一定写 snooze） */
+  /**
+   * 关闭（所有出口都走这里，保证一定写 snooze）。
+   *
+   * 关键在于**按时长分流**（UAT-10）：「稍后提醒」写的抑制窗口明显短于「我知道了」，
+   * 否则两个按钮就是一回事。回调契约不变 —— 两个出口仍然各自调用
+   * `onAcknowledge` / `onSnooze`（哪怕当前调用方没用）。
+   */
   const dismiss = useCallback((via: 'ack' | 'snooze') => {
     // 用"用户此刻看见的那批"写指纹，避免 tick 之间算法漂移
     const targets = visible;
     if (targets.length === 0) return;
+    const minutes = via === 'snooze' ? shortSnoozeMinutes : ackSnoozeMinutes;
     const at = Date.now();
-    const next = recordAlerts(targets, store, at, snoozeMinutes);
+    const next = recordAlerts(targets, store, at, minutes);
     setStore(next);
     saveSnoozeStore(next);
-    const until = at + snoozeMinutes * 60_000;
+    const until = at + minutes * 60_000;
     if (via === 'snooze') onSnooze?.(targets, until);
     else onAcknowledge?.(targets);
-  }, [visible, store, snoozeMinutes, onAcknowledge, onSnooze]);
+  }, [visible, store, ackSnoozeMinutes, shortSnoozeMinutes, onAcknowledge, onSnooze]);
 
   const open = loaded && visible.length > 0;
 
@@ -286,15 +315,17 @@ export default function CapacityAlertModal({
               type="button"
               onClick={() => dismiss('snooze')}
               data-testid="capacity-alert-snooze"
+              title={`${shortSnoozeMinutes} 分钟后再次提醒`}
+              aria-label={`稍后提醒（${shortSnoozeMinutes} 分钟后再次提醒）`}
               className="h-10 px-4 rounded-xl text-sm font-medium border border-dark-600 text-dark-300 hover:text-dark-100 hover:border-dark-500 transition-colors"
             >
               稍后提醒
             </button>
           </div>
           <p className="mt-2 text-center text-[11px] text-dark-600">
-            关闭后 {snoozeMinutes} 分钟内不再弹出；若届时仍未恢复会再次提醒
+            「我知道了」关闭后 {ackSnoozeMinutes} 分钟内不再弹出；「稍后提醒」{shortSnoozeMinutes} 分钟后再提醒
             {remaining > 0 ? `（当前 ${remaining} 分钟后到期）` : ''}
-            ；持续恶化（如告警升级）至少间隔 {MIN_REPEAT_MINUTES} 分钟再提醒。按 Esc 也可关闭
+            ；若届时仍未恢复会再次提醒；持续恶化（如告警升级）至少间隔 {MIN_REPEAT_MINUTES} 分钟再提醒。按 Esc 也可关闭
           </p>
         </div>
       </div>

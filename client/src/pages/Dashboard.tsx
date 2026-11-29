@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
 import { 
   Activity, 
   Cpu, 
@@ -21,6 +21,8 @@ import type { MonitorStats, MonitorHistory, Log, RemoteServer } from '../types';
 import { summarizeDisks } from '../utils/diskUsage';
 // P3-5：顶栏（GlobalStatusBar）是本机监控的唯一采样点，卡片读同一份共享快照
 import { monitorDeviceKey, useMonitorSnapshot } from '../utils/monitorSnapshot';
+// UAT-02：健康徽章复用容量告警的**同一份**类型定义（不新造字段、不新造接口）
+import type { CapacityAlert } from '../utils/capacityAlert';
 
 // ─── Panel drag-and-drop system ───────────────────────────────────────────
 
@@ -263,6 +265,157 @@ function buildRemoteMockHistory(
   }));
 }
 
+// ─── 系统健康徽章（UAT-02） ───────────────────────────────────────────────
+/**
+ * 原来这里是一句**写死的**「系统正常」：本机永远绿灯，而同屏的容量弹窗可能
+ * 正写着「资源即将耗尽」—— 两个组件互相打脸，用户没有任何办法判断该信谁。
+ *
+ * 现在改成三态判定，数据来源只用**已经真实存在**的两处，不新造接口：
+ *   · 容量告警：`/api/monitor/stats` 响应里的 `capacityAlerts`（本机由顶栏发布到
+ *     共享快照、Dashboard 本来就在消费的 stats；字段缺失时按「无告警」处理）；
+ *   · 进程健康：`/api/health` 的 `dbReady` / `logPersistence.ok`（额外拉一次）。
+ *
+ * 判定矩阵（严重度优先，前一条命中即定级）：
+ *   critical 容量告警                     → error（红）
+ *   logPersistence.ok === false           → error（红）
+ *   warning 容量告警                      → degraded（琥珀）
+ *   dbReady === false                     → degraded（琥珀）
+ *   以上都没有（且有任一来源可用）          → ok（绿）
+ *   远程设备                               → remote（不做本机健康判定）
+ *   两处来源都没有数据                      → unknown（灰）
+ *
+ * 为什么 401 不算异常：`/api/health` 在鉴权后面，没带 token 时本来就是 401，
+ * 而 401 的响应体里没有任何健康字段。把它当成「故障」会让**未登录的人一进页面
+ * 就看到红色异常**，这是比写死「系统正常」更糟的假阳性。所以只降级成「未知」。
+ */
+interface HealthProbeFields {
+  dbReady?: boolean;
+  logPersistence?: { ok?: boolean; lastError?: string } | null;
+}
+
+type HealthProbe =
+  | { status: 'known'; fields: HealthProbeFields }
+  | { status: 'unknown'; reason: string };
+
+/** 健康检查轮询间隔：进程级状态，不需要 5s 一次把服务端查出火 */
+const HEALTH_POLL_MS = 60_000;
+
+function useHealthProbe(): HealthProbe {
+  const [probe, setProbe] = useState<HealthProbe>({
+    status: 'unknown',
+    reason: '健康检查尚未返回',
+  });
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const load = async () => {
+      try {
+        const data = await apiFetch<HealthProbeFields>('/api/health');
+        if (cancelled) return;
+        setProbe({ status: 'known', fields: data && typeof data === 'object' ? data : {} });
+      } catch (err) {
+        if (cancelled) return;
+        const status = (err as { status?: number } | null)?.status;
+        setProbe({
+          status: 'unknown',
+          reason: status === 401 || status === 403
+            ? '健康检查需要登录（401/403，响应体里没有健康字段）'
+            : '健康检查不可达',
+        });
+      }
+    };
+
+    void load();
+    // 页面隐藏时不打，与本页其它轮询保持同一条约定
+    const id = setInterval(() => { if (!document.hidden) void load(); }, HEALTH_POLL_MS);
+    return () => { cancelled = true; clearInterval(id); };
+  }, []);
+
+  return probe;
+}
+
+type HealthState = 'ok' | 'degraded' | 'error' | 'remote' | 'unknown';
+
+interface HealthVerdict {
+  state: HealthState;
+  label: string;
+  /** 判定依据，写进徽章 title —— 用户要能追问「你凭什么说正常」 */
+  title: string;
+  pillClass: string;
+  dotClass: string;
+}
+
+const HEALTH_PILL: Record<HealthState, Omit<HealthVerdict, 'state' | 'title'>> = {
+  error: { pillClass: 'bg-red-500/20 text-red-400', dotClass: 'bg-red-400 animate-pulse', label: '系统异常' },
+  degraded: { pillClass: 'bg-yellow-500/20 text-yellow-400', dotClass: 'bg-yellow-400', label: '系统降级' },
+  ok: { pillClass: 'bg-green-500/20 text-green-400', dotClass: 'bg-green-400 animate-pulse', label: '系统正常' },
+  unknown: { pillClass: 'bg-dark-700/60 text-dark-400', dotClass: 'bg-dark-500', label: '健康状态未知' },
+  remote: { pillClass: 'bg-blue-500/20 text-blue-400', dotClass: 'bg-blue-400', label: '远程已连接' },
+};
+
+function computeHealthVerdict({
+  isRemote,
+  capacityAlerts,
+  capacityKnown,
+  probe,
+}: {
+  isRemote: boolean;
+  capacityAlerts: CapacityAlert[];
+  capacityKnown: boolean;
+  probe: HealthProbe;
+}): HealthVerdict {
+  if (isRemote) {
+    // 远程设备的历史 stats 口径不同（顶栏解析的是 /api/remote/servers/:id/stats），
+    // 拿它做本机健康判定会得出「远程机器健康」这种没意义也没依据的结论。
+    return {
+      ...HEALTH_PILL.remote,
+      state: 'remote',
+      title: '远程设备不做本机健康判定',
+    };
+  }
+
+  // 级别统一小写再比：服务端契约是 critical / warning，但演示数据与旧的设备覆盖
+  // 里出现过 `warn` 这种写法 —— 认不出来就会把一条真告警算成「没有告警」。
+  const levelOf = (a: CapacityAlert) => String((a as { level?: unknown })?.level ?? '').toLowerCase();
+  const criticalAlerts = capacityAlerts.filter(a => levelOf(a) === 'critical');
+  const warnAlerts = capacityAlerts.filter(a => levelOf(a) === 'warning' || levelOf(a) === 'warn');
+  const persistenceOk = probe.status === 'known' ? probe.fields.logPersistence?.ok : undefined;
+  const dbReady = probe.status === 'known' ? probe.fields.dbReady : undefined;
+
+  const reasons: string[] = [];
+  if (criticalAlerts.length > 0) reasons.push(`${criticalAlerts.length} 条容量告警（critical）`);
+  if (warnAlerts.length > 0) reasons.push(`${warnAlerts.length} 条容量告警（warning）`);
+  if (persistenceOk === false) {
+    const detail = probe.status === 'known' ? probe.fields.logPersistence?.lastError : undefined;
+    reasons.push(`日志持久化失败（logPersistence.ok=false${detail ? `：${detail}` : ''}）`);
+  }
+  if (dbReady === false) reasons.push('数据库未就绪（dbReady=false）');
+
+  let state: HealthState;
+  if (criticalAlerts.length > 0 || persistenceOk === false) state = 'error';
+  else if (warnAlerts.length > 0 || dbReady === false) state = 'degraded';
+  else if (capacityKnown || probe.status === 'known') state = 'ok';
+  else state = 'unknown';
+
+  if (state === 'ok') {
+    // 「正常」也必须说清是**哪几个来源**都说正常，否则又是一种写死
+    if (capacityKnown) reasons.push('容量告警 0 条');
+    if (probe.status === 'known') reasons.push('数据库就绪', '日志持久化正常');
+  }
+  if (state === 'unknown') {
+    reasons.push(probe.status === 'unknown' ? probe.reason : '容量数据尚未返回');
+  }
+
+  return {
+    ...HEALTH_PILL[state],
+    state,
+    title: state === 'ok' || state === 'unknown'
+      ? reasons.join(' · ')
+      : `判定依据：${reasons.join(' · ')}`,
+  };
+}
+
 // ─── Main Dashboard component ─────────────────────────────────────────────
 
 export default function Dashboard() {
@@ -470,6 +623,23 @@ export default function Dashboard() {
   const sharedMemory: number | null = sharedSnapshotLive ? monitorSnapshot.memory : null;
   const sharedDisk: number | null = sharedSnapshotLive ? monitorSnapshot.disk : null;
 
+  // ── UAT-02：健康徽章的数据来源 ──────────────────────────────────────
+  // 容量告警来自 Dashboard 本来就在消费的 stats（= /api/monitor/stats 响应，
+  // 缺失该字段就是「没有告警」）；stats 为 null 表示「这一轮根本还没拿到数据」，
+  // 与「拿到了、但一条告警都没有」必须区分 —— 否则加载失败也会显示绿灯。
+  const healthProbe = useHealthProbe();
+  const capacityAlerts = useMemo<CapacityAlert[]>(() => {
+    const raw = (stats as (MonitorStats & { capacityAlerts?: unknown }) | null)?.capacityAlerts;
+    if (!Array.isArray(raw)) return [];
+    return (raw as CapacityAlert[]).filter(a => a && typeof a === 'object' && typeof a.level === 'string');
+  }, [stats]);
+  const healthVerdict = computeHealthVerdict({
+    isRemote,
+    capacityAlerts,
+    capacityKnown: stats !== null,
+    probe: healthProbe,
+  });
+
   /**
    * 百分比文案：没有采样就是「—」。
    * 以前这里把 null 兜成 0.0% —— 加载中会看起来「一切正常」，这是最坏的默认值。
@@ -500,7 +670,8 @@ export default function Dashboard() {
   const formatBytes = (bytes: number) => {
     if (!bytes || bytes === 0) return '0 B';
     const k = 1024;
-    const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
+    // 除数是 1024 → 单位用二进制名（UAT-08）
+    const sizes = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
     const i = Math.floor(Math.log(bytes) / Math.log(k));
     return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
   };
@@ -868,16 +1039,25 @@ export default function Dashboard() {
             重置布局
           </button>
 
-          {/* 状态指示 */}
+          {/* 状态指示 —— UAT-02：本机不再写死「系统正常」，
+              data-state 是判定结果，title 是判定依据（见 computeHealthVerdict） */}
           {loading ? (
             <span className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-yellow-500/20 text-yellow-400 text-sm">
               <Loader className="w-3 h-3 animate-spin" />
               加载中
             </span>
           ) : (
-            <span className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-green-500/20 text-green-400 text-sm">
-              <span className="w-2 h-2 rounded-full bg-green-400 animate-pulse" />
-              {isRemote ? '远程已连接' : '系统正常'}
+            <span
+              className={`flex items-center gap-2 px-3 py-1.5 rounded-full text-sm ${healthVerdict.pillClass}`}
+              data-testid="dashboard-health-badge"
+              data-state={healthVerdict.state}
+              data-alert-count={capacityAlerts.length}
+              title={healthVerdict.title}
+              role="status"
+              aria-label={`系统健康：${healthVerdict.label}。${healthVerdict.title}`}
+            >
+              <span className={`w-2 h-2 rounded-full ${healthVerdict.dotClass}`} />
+              {healthVerdict.label}
             </span>
           )}
         </div>
