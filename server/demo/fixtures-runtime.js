@@ -450,10 +450,12 @@ export function demoAnalysisBrief() {
 export function demoAnalysisStatus() {
   return {
     queues: {
-      'log-vllm-engine': { pending: 2, running: true },
-      'log-sglang-batch': { pending: 0, running: false },
-      'log-nginx-access': { pending: 1, running: false },
+      'log-vllm-engine': { pending: 2, running: true, dropped: 0 },
+      'log-sglang-batch': { pending: 0, running: false, dropped: 3 },
+      'log-nginx-access': { pending: 1, running: false, dropped: 0 },
     },
     totalPending: 3,
+    totalDropped: 3,
+    capacity: 200,
   };
 }

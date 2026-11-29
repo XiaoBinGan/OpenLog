@@ -151,7 +151,9 @@ describe('抽取重构不变量', () => {
     const indexSrc = fs.readFileSync(path.join(SERVER_DIR, 'index.js'), 'utf8');
     const definedAtTop = new Set();
     for (const m of indexSrc.matchAll(/^(?:async )?function\s+([A-Za-z_$][\w$]*)/gm)) definedAtTop.add(m[1]);
-    for (const m of indexSrc.matchAll(/^(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=/gm)) definedAtTop.add(m[1]);
+    // 认 `export const X = ...`：index.js 里被导出的常量（如 ANALYSIS_QUEUE_MAX）同样是
+    // 顶层定义，注入给路由工厂完全合法；漏掉 export 前缀会把正常接法判成「找不到定义」。
+    for (const m of indexSrc.matchAll(/^(?:export\s+)?(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=/gm)) definedAtTop.add(m[1]);
     // import 进来的名字也算「有定义」：注入的依赖本来就常常是别的模块的导出
     // （例如 renderDocsHtml 来自 server/openapi.js）。不认 import 会把正常接法判成错误。
     for (const m of indexSrc.matchAll(/^import\s+(?:[\w$]+\s*,\s*)?\{([^}]*)\}\s+from/gm)) {

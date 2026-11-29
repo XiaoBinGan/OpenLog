@@ -54,6 +54,25 @@ export function collectRoutes(app) {
 }
 
 /**
+ * 通用错误响应。
+ *
+ * 为什么每个 operation 都带上：OpenAPI 是从**运行时路由栈**自动生成的，拿不到每个路由
+ * 实际会返回哪些状态码。以前只声明 `200`，于是文档读起来像「这个接口只会成功」——
+ * 例如 `/api/infra/services/:id/preview` 在「没有可用的 Kubernetes 集群」时返回
+ * 400 + 中文原因（这是显式设计分支，不是异常），但 spec 里根本没有 400。
+ *
+ * 这里声明的是**整套 API 的公共契约**（v1.7.2 统一后，`/api/*` 的错误体都是
+ * `{ error, code, detail? }`），具体某条路由是否真的会返回某个码，以该路由实现为准。
+ */
+const COMMON_ERROR_RESPONSES = {
+  400: { description: '请求参数不合法（响应体 error 为中文原因，字段级细节见 details）' },
+  401: { description: '未认证或令牌无效' },
+  403: { description: '无权限，或写能力未启用（如 OPENLOG_K8S_WRITE / OPENLOG_K8S_INFRA）' },
+  404: { description: '资源不存在（响应体 code 为 NOT_FOUND）' },
+  500: { description: '服务器内部错误（响应体为固定中文文案，详细原因只进服务端日志）' },
+};
+
+/**
  * 产出最小可用的 OpenAPI 3.0 文档对象（每路径每方法一个 operation）。
  * @param {any} app express 应用实例
  * @param {{ title?: string, version?: string, serverUrl?: string }} [opts]
@@ -67,7 +86,7 @@ export function buildOpenApi(app, opts = {}) {
     // summary 用 method + path：没有 schema 也要能一眼定位，UI 不用再拼一次
     paths[path][method.toLowerCase()] = {
       summary: `${method} ${path}`,
-      responses: { 200: { description: 'OK' } },
+      responses: { 200: { description: 'OK' }, ...COMMON_ERROR_RESPONSES },
     };
   }
   return {

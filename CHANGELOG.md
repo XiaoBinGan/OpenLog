@@ -5,6 +5,50 @@
 
 ---
 
+## v1.7.6 — 2026-11-29
+
+外部复核（N1 / N2）两条：都是**代码问题**，不是硬件因素。
+
+### N1 分析队列没有上限（真缺陷）
+
+`enqueueAnalysis` 的 30s 防抖只挡「同一条消息」，互异 ERROR 会**全部入队**；而单条分析要调一次模型
+（243 实测吞吐 0.5–1.2 条/分钟）。产得比消得快时队列只涨不落：50 行互异 ERROR 就是 +50，
+786 条要排 11–26 小时，期间内存一直被 message 全文占着。
+
+更糟的是 `GET /api/analysis/status` 早就有，但**前端从未消费** —— 积压对用户完全不可见，
+只能靠 `docker logs` 里那句「待处理: 58」猜。
+
+修法：
+
+- 每源队列上限 `ANALYSIS_QUEUE_MAX`（默认 200，`OPENLOG_ANALYSIS_QUEUE_MAX` 可调）；
+  满了丢**最旧**的一条（新错误通常更相关），累计 `dropped`；
+- 丢弃日志按「首次 + 每 50 条」打一次，避免刷屏式 ERROR 把日志自己淹掉；
+- `/api/analysis/status` 增加 `totalDropped` 与 `capacity`（`capacity: null` 表示没注入，不谎报 0）；
+- 「分析历史」页新增队列状态条：`分析队列：N / 200 条待分析`，`dropped > 0` 时变琥珀色并显示
+  「已丢弃 M 条（队列满，最旧的先丢）」—— 这样「少分析了几条」不再是黑盒；
+- demo fixture 同步 `dropped` / `totalDropped` / `capacity`，演示模式不炸。
+
+### N2 `/api/infra/services` 的 400 不在 OpenAPI 里（文档全局现象）
+
+`server/openapi.js` 从**运行时路由栈**自动生成，每个 operation 硬编码 `responses: { 200 }` ——
+所以「只声明 200」不是 infra 特有，是**所有接口**都缺错误码。而 `routes/infra.js` 的
+「没有可用的 Kubernetes 集群」返回 400 是显式设计分支（不是异常）。
+
+修法：生成器统一挂 `COMMON_ERROR_RESPONSES`（400/401/403/404/500），一次覆盖全部 operation，
+并在注释里写清「具体某条路由是否真的会返回某个码，以该路由实现为准」—— 自动生成拿不到逐路由的响应集，
+与其假装精确，不如声明公共契约。
+
+### 顺带修的两处测试脆弱
+
+- `demo-runtime.test.js` 对 `/api/analysis/status` 用 `toEqual` 严格匹配响应体，新增字段就红 → 改 `toMatchObject`；
+- `refactor.test.js` 的「注入名必须在 index.js 顶层有定义」不认 `export const`，把 `ANALYSIS_QUEUE_MAX` 判成未定义 → 正则补 `export` 前缀。
+
+### 验证
+
+- 全量 **4679 通过 + 1 跳过**（214 文件）；server/client lint 0/0；build ✅
+- 新增 4 条用例：status 暴露 pending/running/dropped/capacity、缺 dropped 字段按 0、无容量注入为 null、
+  demo fixture 同形状
+
 ## v1.7.5 — 2026-11-29
 
 两项产品向能力 + 一处接线缺口。两个并行代理按文件所有权切分。

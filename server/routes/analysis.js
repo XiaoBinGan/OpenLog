@@ -11,7 +11,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { isDemoMode, DEMO_DISABLED, demoJson } from '../demo/mode.js';
 import { demoAnalysisHistory, demoAnalysisBrief, demoAnalysisStatus } from '../demo/fixtures-runtime.js';
 
-export default function createAnalysisRouter({ analysisQueues, analysisHistory, enqueueAnalysis }) {
+export default function createAnalysisRouter({ analysisQueues, analysisHistory, enqueueAnalysis, queueCapacity }) {
   const router = express.Router();
 
 // 查询所有服务分析队列状态
@@ -19,13 +19,23 @@ router.get('/api/analysis/status', (req, res) => {
   // 演示模式：三个演示源的队列状态（空对象会让「分析队列」面板看起来像坏了）
   if (isDemoMode()) return res.json(demoJson(demoAnalysisStatus()));
   const result = {};
+  let totalPending = 0;
+  let totalDropped = 0;
   analysisQueues.forEach((q, sourceId) => {
-    result[sourceId] = {
-      pending: q.pending.length,
-      running: q.running
-    };
+    const dropped = Number(q.dropped) || 0;
+    totalPending += q.pending.length;
+    totalDropped += dropped;
+    // dropped > 0 说明队列曾经满过 —— 界面上要能看见「有些错误没被分析」，
+    // 否则「分析里怎么少了几条」永远是黑盒。
+    result[sourceId] = { pending: q.pending.length, running: q.running, dropped };
   });
-  res.json({ queues: result, totalPending: [...analysisQueues.values()].reduce((s, q) => s + q.pending.length, 0) });
+  res.json({
+    queues: result,
+    totalPending,
+    totalDropped,
+    // 前端要知道容量才能显示「58 / 200」这种进度，而不是只看到一个绝对数
+    capacity: Number(queueCapacity) || null,
+  });
 });
 
 // 主动触发某服务的分析（POST body: { message, sourceId }）

@@ -38,6 +38,16 @@ export default function AnalysisHistory() {
   const [expanded, setExpanded] = useState<string | null>(null);
   const [filter, setFilter] = useState<{ sourceId: string; status: string }>({ sourceId: '', status: '' });
   const [search, setSearch] = useState('');
+  /**
+   * 分析队列状态（N1）：/api/analysis/status 一直存在，但此前**没有任何前端消费它** ——
+   * 分析吞吐只有 0.5–1.2 条/分钟，互异 ERROR 一多就积压，用户却完全看不到。
+   * 这里把「积压 / 被丢弃」显示出来：丢弃 > 0 说明队列满过，有些错误没被分析。
+   */
+  const [queueStatus, setQueueStatus] = useState<{
+    totalPending: number;
+    totalDropped: number;
+    capacity: number | null;
+  } | null>(null);
 
   const loadHistory = async () => {
     setLoading(true);
@@ -68,6 +78,30 @@ export default function AnalysisHistory() {
 
   // eslint-disable-next-line react-hooks/exhaustive-deps -- 只依赖稳定字段而非整个对象：依赖整个对象会在每次 render 重跑（对象未 memo 化），导致重复请求甚至死循环
   useEffect(() => { loadHistory(); }, [filter]);
+
+  useEffect(() => {
+    let alive = true;
+    const loadQueue = async () => {
+      try {
+        // GET 用 apiFetch（apiJson 只接写方法）
+        const data = await apiFetch<{ totalPending?: number; totalDropped?: number; capacity?: number | null }>(
+          '/api/analysis/status',
+        );
+        if (!alive) return;
+        setQueueStatus({
+          totalPending: Number(data?.totalPending) || 0,
+          totalDropped: Number(data?.totalDropped) || 0,
+          capacity: typeof data?.capacity === 'number' ? data.capacity : null,
+        });
+      } catch {
+        if (alive) setQueueStatus(null);
+      }
+    };
+    void loadQueue();
+    // 30s 一次：队列变化很慢，没必要跟着 5s 的状态轮询
+    const timer = setInterval(loadQueue, 30000);
+    return () => { alive = false; clearInterval(timer); };
+  }, []);
 
   const deleteRecord = async (id: string) => {
     try {
@@ -131,6 +165,35 @@ export default function AnalysisHistory() {
           </button>
         )}
       </div>
+
+      {/* 分析队列（N1）：吞吐 0.5–1.2 条/分钟，积压必须可见，否则「少分析了几条」是黑盒 */}
+      {queueStatus && (
+        <div
+          data-testid="analysis-queue-status"
+          data-pending={queueStatus.totalPending}
+          data-dropped={queueStatus.totalDropped}
+          className={`rounded-lg border px-3 py-2 text-xs flex flex-wrap items-center gap-x-4 gap-y-1 ${
+            queueStatus.totalDropped > 0
+              ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+              : queueStatus.totalPending > 0
+                ? 'border-accent-500/30 bg-accent-500/10 text-accent-200'
+                : 'border-dark-700/60 bg-dark-800/40 text-dark-400'
+          }`}
+        >
+          <span>
+            分析队列：<span className="font-mono">{queueStatus.totalPending}</span>
+            {queueStatus.capacity ? <span className="text-dark-500"> / {queueStatus.capacity}</span> : null} 条待分析
+          </span>
+          {queueStatus.totalDropped > 0 && (
+            <span data-testid="analysis-queue-dropped">
+              已丢弃 <span className="font-mono">{queueStatus.totalDropped}</span> 条（队列满，最旧的先丢）
+            </span>
+          )}
+          {queueStatus.totalPending === 0 && queueStatus.totalDropped === 0 && (
+            <span className="text-dark-500">没有积压</span>
+          )}
+        </div>
+      )}
 
       {/* Filters */}
       <div className="flex flex-wrap items-center gap-2">

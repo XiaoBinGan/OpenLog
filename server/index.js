@@ -1391,7 +1391,19 @@ function parseLogLine(line, source) {
 }
 
 // 多任务分析队列：每个服务（sourceId）独立队列
-const analysisQueues = new Map(); // sourceId -> { running: bool, pending: [] }
+const analysisQueues = new Map(); // sourceId -> { running, pending: [], dropped }
+/**
+ * 每个源的分析队列上限。
+ *
+ * 为什么必须有：`enqueueAnalysis` 的 30s 防抖只挡「同一条消息」，互异 ERROR 会**全部入队**；
+ * 而单条分析要调一次模型（243 实测吞吐 0.5–1.2 条/分钟）。产得比消得快时队列只涨不落 ——
+ * 50 行互异 ERROR 就是 +50，786 条要排 11–26 小时，期间内存一直被 message 全文占着，
+ * 且前端从来没消费 `/api/analysis/status`，积压对用户完全不可见。
+ *
+ * 满了丢**最旧**的一条（新错误通常更相关），并累计 dropped 供状态接口展示。
+ * 200 的取值：内存量级可忽略（每条也就几 KB），但足够覆盖一次突发刷屏。
+ */
+export const ANALYSIS_QUEUE_MAX = Math.max(1, Number(process.env.OPENLOG_ANALYSIS_QUEUE_MAX) || 200);
 const analysisDebounce = new Map(); // key -> timestamp
 const DEBOUNCE_MS = 30_000;
 
@@ -1414,7 +1426,7 @@ function addAnalysisRecord(record) {
 
 function getQueue(sourceId) {
   if (!analysisQueues.has(sourceId)) {
-    analysisQueues.set(sourceId, { running: false, pending: [] });
+    analysisQueues.set(sourceId, { running: false, pending: [], dropped: 0 });
   }
   return analysisQueues.get(sourceId);
 }
@@ -1660,6 +1672,16 @@ function enqueueAnalysis(log, source) {
   }
   analysisDebounce.set(key, now);
 
+  // 队列有界：满了丢最旧的一条（新错误通常更相关），并计数供状态接口展示。
+  // 不丢的话，互异 ERROR 持续产生时 pending 会无限增长（吞吐只有 0.5–1.2 条/分钟）。
+  if (q.pending.length >= ANALYSIS_QUEUE_MAX) {
+    q.pending.shift();
+    q.dropped = (q.dropped || 0) + 1;
+    // 只在第一次与每 50 条打一次：不然刷屏式 ERROR 会把日志自己淹掉
+    if (q.dropped === 1 || q.dropped % 50 === 0) {
+      console.warn(`[${sourceId}] ⚠️ 分析队列已满（${ANALYSIS_QUEUE_MAX}），已丢弃最旧消息（累计 ${q.dropped} 条）`);
+    }
+  }
   q.pending.push({ log, source });
   console.log(`[${sourceId}] 📋 加入分析队列 (待处理: ${q.pending.length})`);
   processQueue(sourceId);
@@ -2389,7 +2411,7 @@ app.use(skillsRouter);
 // ============================================================
 // 日志分析状态 API —— 已抽到 server/routes/analysis.js
 // ============================================================
-app.use(createAnalysisRouter({ analysisQueues, analysisHistory, enqueueAnalysis }));
+app.use(createAnalysisRouter({ analysisQueues, analysisHistory, enqueueAnalysis, queueCapacity: ANALYSIS_QUEUE_MAX }));
 
 // ============================================================
 // 运维助手知识库 —— 已抽到 server/routes/assistant-memory.js

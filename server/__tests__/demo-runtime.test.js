@@ -430,7 +430,8 @@ describe('关闭 OPENLOG_DEMO 时走真实分支（行为与改动前一致）',
 
       const status = await call('/api/analysis/status');
       expect(status.body).not.toHaveProperty('demo');
-      expect(status.body).toEqual({ queues: {}, totalPending: 0 });
+      // v1.7.6：状态接口新增 totalDropped / capacity（队列有界后必须能看见丢弃与容量）
+      expect(status.body).toMatchObject({ queues: {}, totalPending: 0, totalDropped: 0 });
     } finally { await close(); }
   });
 
