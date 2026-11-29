@@ -27,6 +27,8 @@
 
 | 归档文件 | 镜像 | 镜像 ID | commit | 大小 | 归档时间 | SHA256 | 备注 | 位置 |
 |---|---|---|---|---|---|---|---|---|
+| `openlog-baf7c7ab-20261129-201216.tar.gz` | `openlog:baf7c7ab` | `-` | `baf7c7ab` | 197M | 2026-11-29 20:12 | `21e12e8d258c…` | 最新（linux/amd64）**v1.7.3**：82 处 5xx 契约 / streamLevels 设置化 / generate-sample 批量写 / 远程 CPU 同源 | 本地 + 离线包 |
+| `openlog-baf7c7ab-20261129-201316.tar.gz` | `openlog:baf7c7ab` | `-` | `baf7c7ab` | 188M | 2026-11-29 20:13 | `af13428cef5e…` | 同上（linux/arm64） | 本地 + 离线包 |
 | `openlog-f456f16b-20261129-191447.tar.gz` | `openlog:f456f16b` | `08495d99032d` | `f456f16b` | 197M | 2026-11-29 19:14 | `fc669fa9d01b…` | 最新（linux/amd64）**v1.7.2**：安全头 / 错误契约 / 设置 schema / 巡检入流 / 日志分页 / CPU 同源 | 本地 + 离线包 |
 | `openlog-f456f16b-20261129-191535.tar.gz` | `openlog:f456f16b` | `08495d99032d` | `f456f16b` | 188M | 2026-11-29 19:15 | `c7bf053b11e4…` | 同上（linux/arm64） | 本地 + 离线包 |
 | `openlog-2734c86f-20261129-181008.tar.gz` | `openlog:2734c86f` | `146e482b35e6` | `2734c86f` | 197M | 2026-11-29 18:10 | `769558893ec2…` | 最新（linux/amd64）**v1.7.1**：P0 日志主链路（多行采集/外键）+ P1 限流/参数/远程指标 + P2 缓存/gzip/TSDB/巡检 + P3 version/HEALTHCHECK/a11y | 本地 + 离线包 |
