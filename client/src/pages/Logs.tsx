@@ -32,11 +32,24 @@ const LEVELS = ['INFO', 'WARN', 'WARNING', 'ERROR', 'DEBUG', 'TRACE', 'FATAL'];
 const SEARCH_DEBOUNCE_MS = 300;
 
 /**
- * 本机日志一次取多少条。
- * 既是请求的 limit，也是下面「仅过滤最近 N 条」提示里的 N —— 两处必须同一个数，
- * 否则提示会撒谎。
+ * 本机日志每页条数（P3-8 分页）。
+ *
+ * 修复前：固定取最新 200 条、没有「加载更多」。服务端内存缓冲有 10000 条，
+ * 用户能看到的永远只有最前面 200 条，更早的历史完全不可达 —— 而且这个 200
+ * 还是写死在请求里的，既不能往前翻，也不知道「到底还有没有」。
+ *
+ * 现在：首屏 1 页，点「加载更多」按 PAGE_SIZE 递增 offset 追加
+ * （服务端 v1.7.1 起支持 offset，非法值会回退到 0）。
  */
-const LOCAL_FETCH_LIMIT = 200;
+const PAGE_SIZE = 100;
+
+/**
+ * 实时推送（WS）行的本地缓存上限。
+ *
+ * 实时行**单独存放**，不混进分页结果里 —— 这是「分页 + 实时插入」能共存的关键：
+ * 分页 offset 只认服务端页数据，实时插入只动列表顶部。
+ */
+const MAX_LIVE_ROWS = 500;
 
 const LEVEL_COLORS = {
   ERROR: 'text-red-500 bg-red-500/10 border-red-500/30',
@@ -71,12 +84,25 @@ export default function Logs() {
   const { activeServer, loadFiles, navigateDir, goUp, loadLogs } = useRemote();
 
   // ── 本机设备状态 ──
+  // localLogs 只放「服务端分页页数据」：实时推送行在 liveLogs，渲染时合并在顶部。
   const [localLogs, setLocalLogs] = useState<Log[]>([]);
+  /**
+   * 实时推送（WS）进来的行（P3-8）。
+   *
+   * 不塞进 localLogs 的原因：分页的 offset 语义必须只由「服务端页数据」决定。
+   * WS 行一旦混进去，每来一条实时日志列表就变长一条，`offset = 已加载行数` 会被
+   * 「顶歪」—— 点加载更多时要么把已看过的行再拉一次，要么跳过后面的行。
+   */
+  const [liveLogs, setLiveLogs] = useState<Log[]>([]);
   const [localTotal, setLocalTotal] = useState(0);
   const [localLoading, setLocalLoading] = useState(false);
   // 与 localLoading 分开：localLoading 会让「刷新」按钮转圈并可能在空列表时占满屏幕，
   // 而来回改筛选条件时只是「正在筛」，列表必须留在原地（见 fetchLocalLogs）。
   const [localFiltering, setLocalFiltering] = useState(false);
+  /** 加载更多在飞：按钮 disabled + 文案「加载中…」 */
+  const [localLoadingMore, setLocalLoadingMore] = useState(false);
+  /** 服务端页数据是否已到末尾（到达末尾时按钮换成「已到末尾（共 N 条）」） */
+  const [localEnd, setLocalEnd] = useState(false);
   const [search, setSearch] = useState('');
   const [levelFilter, setLevelFilter] = useState<string>('');
   const [autoRefresh, setAutoRefresh] = useState(true);
@@ -85,8 +111,23 @@ export default function Logs() {
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // 首次挂载标记：第一次拉取不防抖（实时模式下也不该从空白列表开始）。
   const firstFetchRef = useRef(true);
-  // 请求序号：丢弃「先发后到」的过期响应，避免慢请求把新筛选结果覆盖回旧数据。
-  const requestSeqRef = useRef(0);
+  /**
+   * 分页游标：**已经从服务端页里拿到的行数**（不含 WS 行）。
+   * 下一次「加载更多」的 offset 就是它 —— 所以实时插入不会改变 offset 语义。
+   */
+  const pagedCountRef = useRef(0);
+  /**
+   * 列表代际（P3-8）：每次「重置到第一页」+1，加载更多只在自己出发时的代际内有效。
+   *
+   * 这样「防抖搜索触发的重置」与「加载更多」互不打断：
+   * 重置会把代际推高一格 → 还在飞的加载更多响应回来时对不上，直接丢弃；
+   * 而重置自己的响应不受加载更多影响（加载更多不推代际）。
+   */
+  const generationRef = useRef(0);
+  /** 加载更多自己的请求序号：同一代内连点只认最后一次 */
+  const loadMoreSeqRef = useRef(0);
+  /** 加载更多是否在飞（ref 版本，不依赖 state 批处理时机，防连点重复请求） */
+  const loadingMoreRef = useRef(false);
   // WS 回调里要读「最新」的筛选条件：效果只在 isRemote/autoRefresh 变化时重建，
   // 闭包里的 search 会是旧的。render 阶段同步赋值，保证任何回调拿到的都是本次渲染的值。
   const filtersRef = useRef({ search, levelFilter });
@@ -169,45 +210,116 @@ export default function Logs() {
         // 否则「只看 ERROR」时新到的 INFO 也会插进列表顶部。
         const { search: currentSearch, levelFilter: currentLevel } = filtersRef.current;
         if (!matchesFilters(data.data, currentSearch, currentLevel)) return;
-        setLocalLogs(prev => [data.data, ...prev].slice(0, 1000));
+        // P3-8：只插到「实时行」的顶部，不碰分页页数据 —— 所以已加载的 offset
+        // 语义不变，不会因为插入而重复拉取（见 pagedCountRef 的注释）。
+        setLiveLogs(prev => [data.data, ...prev].slice(0, MAX_LIVE_ROWS));
         setLocalTotal(prev => prev + 1);
       }
     };
     wsRef.current = ws;
   };
 
-  const fetchLocalLogs = async () => {
-    // 每次请求领一个序号；回来时如果已经有更新的请求发出，就丢弃这次结果。
-    const seq = ++requestSeqRef.current;
-    setLocalLoading(true);
-    setLocalFiltering(true);
+  /**
+   * 拉取本机日志（P3-8 分页）。
+   *
+   * - `mode: 'reset'`（默认）：回到第一页（offset=0），成功后**整体替换**列表。
+   *   防抖搜索 / 级别切换 / 刷新 / 首次挂载都走这条路。
+   * - `mode: 'more'`：从 `pagedCountRef` 继续往后翻一页，成功后**追加**。
+   *
+   * 并发语义（两条路径不能互相打断）：
+   *   - 重置会开启新代际（generationRef+1）；加载更多不推代际，只认自己出发时的代际，
+   *     并且同一代内只有最后一个加载更多有效（loadMoreSeqRef）。
+   *   - 所以：先发的加载更多回来时若已经被重置顶掉 → 丢弃；重置自己的响应则不会被
+   *     加载更多顶掉。谁先回来都不影响「最终列表 = 当前筛选的第 1..N 页」。
+   */
+  const fetchLocalLogs = async (mode: 'reset' | 'more' = 'reset') => {
+    const append = mode === 'more';
+    // 连点兜底：按钮已经 disabled，这里再挡一层（state 可能是旧值）
+    if (append && loadingMoreRef.current) return;
+
+    const offset = append ? pagedCountRef.current : 0;
+    const generation = append ? generationRef.current : ++generationRef.current;
+    const seq = append ? ++loadMoreSeqRef.current : 0;
+    /** 这次响应回来时还作数吗？ */
+    const isCurrent = () =>
+      generation === generationRef.current && (!append || seq === loadMoreSeqRef.current);
+
+    if (append) {
+      loadingMoreRef.current = true;
+      setLocalLoadingMore(true);
+    } else {
+      setLocalLoading(true);
+      setLocalFiltering(true);
+      // 重置：先把「到底」标记清掉，让按钮回到可点状态（数据等响应回来再整体替换，
+      // 不在请求开始时清空列表 —— 否则每次改关键字都会闪白）
+      setLocalEnd(false);
+    }
+
     try {
       const params = new URLSearchParams();
       if (levelFilter) params.append('level', levelFilter);
       if (search) params.append('search', search);
-      params.append('limit', String(LOCAL_FETCH_LIMIT));
+      params.append('limit', String(PAGE_SIZE));
+      params.append('offset', String(offset));
       const data = await apiFetch<{ logs?: Log[]; total?: number }>(`/api/logs?${params}`);
-      if (seq !== requestSeqRef.current) return;
-      // 注意顺序：先拿到新数据再整体替换，**不在请求开始时清空** ——
-      // 否则每次改关键字都会闪白一下，看起来像「数据没了」。
-      setLocalLogs(data.logs || []);
-      setLocalTotal(data.total || 0);
+      if (!isCurrent()) return;
+
+      const rows = data.logs || [];
+      const total = typeof data.total === 'number' ? data.total : 0;
+      setLocalTotal(total);
+
+      if (append) {
+        pagedCountRef.current = offset + rows.length;
+        setLocalLogs(prev => {
+          // 两次翻页之间服务端缓冲可能变动（写入新日志 / 被清理），同一条日志
+          // 不该在列表里出现两次 —— 按 id 去重后再追加。
+          const seen = new Set(prev.map(log => log.id));
+          return [...prev, ...rows.filter(log => !seen.has(log.id))];
+        });
+      } else {
+        pagedCountRef.current = rows.length;
+        setLocalLogs(rows);
+      }
+
+      // 到底判定：这批是空的 / 不足一页 / 已经覆盖 total。
+      // 注意不能用「已渲染行数 >= total」：实时行会让总数和渲染行数各自漂移。
+      setLocalEnd(
+        rows.length === 0
+        || rows.length < PAGE_SIZE
+        || (total > 0 && offset + rows.length >= total),
+      );
     } catch (err) {
       console.error('Failed to fetch local logs:', err);
     } finally {
-      if (seq === requestSeqRef.current) {
+      if (append) {
+        loadingMoreRef.current = false;
+        setLocalLoadingMore(false);
+      } else if (generation === generationRef.current) {
         setLocalLoading(false);
         setLocalFiltering(false);
       }
     }
   };
 
+  /** 「加载更多」：翻下一页（重置/筛选中不响应，避免两条路径抢列表） */
+  const handleLoadMore = () => {
+    if (isRemote) return;
+    if (localLoadingMore || localLoading) return;
+    fetchLocalLogs('more');
+  };
+
   const clearLocalLogs = async () => {
     if (confirm('确定要清空所有日志吗？')) {
       try {
         await apiFetch('/api/logs', { method: 'DELETE' });
+        // 清空也是一次列表重置：游标和代际一起归零，否则下一次「加载更多」
+        // 会从旧 offset 开始（跳过清空后重新写入的日志）
+        generationRef.current += 1;
+        pagedCountRef.current = 0;
         setLocalLogs([]);
+        setLiveLogs([]);
         setLocalTotal(0);
+        setLocalEnd(false);
       } catch (err) {
         console.error('Failed to clear local logs:', err);
       }
@@ -250,9 +362,19 @@ export default function Logs() {
   // 本机列表**不再做渲染期过滤**：/api/logs 已按 level/search 在服务端过滤，
   // 渲染期再筛一次只会在「新条件的请求还没回来」时把旧批次筛空（闪白）。
   // 实时推送的行在 WS 回调里按同一套规则匹配（见 matchesFilters）。
-  const logs: Log[] = isRemote ? remoteLogs : localLogs;
+  //
+  // P3-8：实时行（liveLogs）永远排在分页行（localLogs）前面 —— 新推送在最顶部；
+  // 同 id 去重：翻页期间服务端可能已经把这条实时日志写进缓冲，不该出现两行。
+  const pagedIds = new Set(localLogs.map(log => log.id));
+  const visibleLocalLogs: Log[] = [
+    ...liveLogs.filter(log => !pagedIds.has(log.id)),
+    ...localLogs,
+  ];
+  const logs: Log[] = isRemote ? remoteLogs : visibleLocalLogs;
   const total: number = isRemote ? remoteTotal : localTotal;
   const loading: boolean = isRemote ? remoteLoading : localLoading;
+  /** 已从服务端分页拿到的行数（实时行不算，见 pagedCountRef） */
+  const loadedPages = localLogs.length;
 
   // ── 远程文件浏览器 ──
   const renderFileBrowser = () => {
@@ -418,10 +540,11 @@ export default function Logs() {
         </div>
       )}
 
-      {/* 过滤范围说明：说清楚「搜索的是哪一段」，不假装是服务端全量搜索 */}
+      {/* 过滤范围说明：说清楚「搜索的是哪一段」。
+          P3-8 起支持翻页，所以不再是「只有最近 200 条」，而是「已按条件加载前 N 条」 */}
       {!isRemote && (search || levelFilter) && (
         <p className="text-xs text-dark-500" data-testid="logs-filter-scope">
-          仅过滤最近 {LOCAL_FETCH_LIMIT} 条（服务端内存缓冲）+ 实时推送行本地匹配
+          已按条件加载 {loadedPages} 条（匹配 {total} 条；更早的匹配日志点「加载更多」）
         </p>
       )}
 
@@ -477,6 +600,28 @@ export default function Logs() {
           )}
         </div>
       </div>
+
+      {/* 分页（本机）—— P3-8：
+          没到底 → 「加载更多」（加载中 disabled + 「加载中…」）；
+          到底   → 「已到末尾（共 N 条）」，不再给一个点了没反应的按钮 */}
+      {!isRemote && logs.length > 0 && (
+        <div className="text-center" data-testid="logs-pagination">
+          {localEnd ? (
+            <p className="py-2 text-sm text-dark-500" data-testid="logs-end">
+              已到末尾（共 {total} 条）
+            </p>
+          ) : (
+            <button
+              onClick={handleLoadMore}
+              disabled={localLoadingMore || localLoading}
+              data-testid="logs-load-more"
+              className="px-6 py-2 rounded-lg bg-dark-800 text-dark-300 hover:bg-dark-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {localLoadingMore ? '加载中…' : '加载更多'}
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Load More - for remote */}
       {isRemote && logs.length > 0 && logs.length < total && (

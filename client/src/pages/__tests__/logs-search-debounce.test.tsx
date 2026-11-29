@@ -14,7 +14,7 @@
  *   4. 请求在飞时不闪白：上一批数据还在 + 「筛选中…」提示出现；
  *   5. 卸载时清掉定时器，不留悬挂的 setTimeout；
  *   6. 实时推送的 WS 行也受当前筛选条件约束（客户端兜底过滤）；
- *   7. 「仅过滤最近 N 条」的诚实提示。
+ *   7. 筛选范围提示（P3-8 之后改为「已按条件加载 N 条」）。
  *
  * 依赖全部打桩（apiFetch / Device / Remote），渲染方式沿用本目录已有测试的
  * `createRoot` + `act`，不用 testing-library（项目没有这个依赖）。
@@ -167,7 +167,10 @@ describe('Logs 页面：搜索/级别筛选 300ms 防抖', () => {
     const url = String(h.apiFetch.mock.calls[0][0]);
     expect(url).toContain('/api/logs?');
     expect(url).toContain('search=error');
-    expect(url).toContain('limit=200');
+    // P3-8 起改为分页：每页 100 条，防抖触发的是一次「重置到第一页」（offset=0），
+    // 不再是原来写死的 limit=200
+    expect(url).toContain('limit=100');
+    expect(url).toContain('offset=0');
   });
 
   it('快速连续输入只发最后一次请求', async () => {
@@ -281,14 +284,17 @@ describe('Logs 页面：搜索/级别筛选 300ms 防抖', () => {
     expect(container.textContent).toContain('live error row');
   });
 
-  it('筛选生效时给出「仅过滤最近 N 条」的诚实提示', async () => {
+  it('筛选生效时给出「当前按条件加载了多少条」的诚实提示', async () => {
     await mount();
     const input = el<HTMLInputElement>('logs-search');
     await act(async () => { typeInto(input, 'error'); });
     await tick(300);
 
     const note = el('logs-filter-scope');
-    expect(note.textContent).toContain('仅过滤最近 200 条');
+    // P3-8：有了分页就不再是「仅过滤最近 200 条」，而是说清「已按条件加载 N 条」，
+    // 并指向「加载更多」（否则用户会以为只有这一屏可看）
+    expect(note.textContent).toContain('已按条件加载');
+    expect(note.textContent).toContain('加载更多');
     // 不能暗示「服务端全量搜索」
     expect(note.textContent).not.toContain('全部日志');
   });

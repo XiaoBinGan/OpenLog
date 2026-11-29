@@ -62,6 +62,70 @@ export function timestampParam(value) {
   return Number.isFinite(ts) ? ts : null;
 }
 
+/**
+ * generate-sample 单次最多生成多少条。
+ *
+ * 这个接口是演示按钮的后端，但一次性写缓冲 + 逐条推 WS + 逐条入库，
+ * 所以即使「只是演示」也必须封顶：1000 条足够演示出分页/滚动的效果，
+ * 再往上就只是拿演示接口当内存/DB/WS 的压力源用。
+ */
+export const SAMPLE_COUNT_MAX = 1000;
+/** 未传 count 时的「演示感」条数区间（含两端）：沿用原来写死的随机 5–14 条。 */
+const SAMPLE_COUNT_RANDOM_MIN = 5;
+const SAMPLE_COUNT_RANDOM_MAX = 14;
+
+/**
+ * 解析 generate-sample 的 `count`（243 生产报告 P3-4：传了 count 却被完全忽略）。
+ *
+ * 规则（body 优先于 query）：
+ *   · 整数 1–1000 → 原样使用
+ *   · > 1000 → 截断到 SAMPLE_COUNT_MAX，并返回 truncated: true（让调用方知道少给了）
+ *   · 缺失 / 非整数 / ≤ 0 → 回退随机 5–14（演示语义：不传就随机）
+ *
+ * 两个刻意的取舍：
+ *   1. **不返回 400**。这与本文件 intParam 的态度一致：演示接口的参数写错应该
+ *      仍然给出可看的数据，而不是把「点一下看效果」变成错误页。
+ *   2. body 里给了 count 但非法时**不回头读 query**。`body 优先` 指的是「以哪个为准」，
+ *      不是「哪个能用用哪个」；否则 `{count:'abc'}` + `?count=500` 会静默生成 500 条，
+ *      与调用方实际配置完全脱节，排查时更难看出自己传错了。
+ *
+ * @param {unknown} bodyValue  req.body?.count
+ * @param {unknown} queryValue req.query?.count
+ * @returns {{ count: number, truncated: boolean, requested: number | null }}
+ *   requested = 调用方明确请求的条数（未传/非法时为 null）
+ */
+export function sampleCountParam(bodyValue, queryValue) {
+  const pick = (v) => (Array.isArray(v) ? v[0] : v); // `?count=1&count=2` → 取第一个，与 intParam 一致
+  const rawBody = pick(bodyValue);
+  const rawQuery = pick(queryValue);
+  const raw = rawBody !== undefined && rawBody !== null ? rawBody : rawQuery;
+
+  const randomCount = () =>
+    Math.floor(Math.random() * (SAMPLE_COUNT_RANDOM_MAX - SAMPLE_COUNT_RANDOM_MIN + 1)) +
+    SAMPLE_COUNT_RANDOM_MIN;
+  const fallback = () => ({ count: randomCount(), truncated: false, requested: null });
+
+  if (raw === undefined || raw === null) return fallback();
+  if (typeof raw === 'string' && raw.trim() === '') return fallback();
+
+  // 只接受「整数」：`parseInt('5abc')` = 5，会把笔误当合法值，所以字符串走严格正则；
+  // 数字型（JSON body 里的 500）直接判 Number.isInteger。
+  let parsed;
+  if (typeof raw === 'number') {
+    parsed = raw;
+  } else if (typeof raw === 'string' && /^[+-]?\d+$/.test(raw.trim())) {
+    parsed = Number(raw.trim());
+  } else {
+    return fallback();
+  }
+
+  if (!Number.isInteger(parsed) || parsed < 1) return fallback();
+  if (parsed > SAMPLE_COUNT_MAX) {
+    return { count: SAMPLE_COUNT_MAX, truncated: true, requested: parsed };
+  }
+  return { count: parsed, truncated: false, requested: parsed };
+}
+
 export default function createLogsRouter({ logs, ensureSettings, saveLog, broadcast }) {
   const router = express.Router();
 
@@ -449,7 +513,11 @@ router.post('/api/logs/generate-sample', (req, res) => {
     'API response time degraded: 2.5s'
   ];
 
-  const count = Math.floor(Math.random() * 10) + 5;
+  // 243 生产报告 P3-4：这行原来是写死的 `Math.floor(Math.random() * 10) + 5`
+  // —— 请求体/query 里的 count 被彻底忽略，传 500 也只回 5–14 条。
+  // 现在：body 优先、query 兜底，1–1000 生效，>1000 截断并标 truncated，
+  // 缺失/非法回退随机 5–14（保持原来的「演示感」）。
+  const { count, truncated, requested } = sampleCountParam(req.body?.count, req.query?.count);
 
   for (let i = 0; i < count; i++) {
     const level = levels[Math.floor(Math.random() * levels.length)];
@@ -469,7 +537,9 @@ router.post('/api/logs/generate-sample', (req, res) => {
     broadcast({ type: 'log', data: log });
   }
 
-  res.json({ success: true, count });
+  // 响应里的 count 必须是**实际生成的条数**：原来的隐患是一旦参数生效却仍回旧值，
+  // 调用方会拿到「count: 500」而缓冲/WS 里只有 10 条，断言与排查都会跑偏。
+  res.json({ success: true, count, truncated, requested });
 });
 
   return router;

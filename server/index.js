@@ -10,6 +10,7 @@ import { isImageUnsupportedError, setCachedVisionSupport } from './vision-probe.
 import cors from 'cors';
 import compression from 'compression';
 import { APP_VERSION, APP_COMMIT, shouldCompress } from './runtime-info.js';
+import { normalizeStoredLevels } from './routes/settings.js';
 import { createServer } from 'http';
 import { WebSocketServer } from 'ws';
 import crypto from 'crypto';
@@ -449,6 +450,10 @@ async function initDatabase() {
 }
 
 const app = express();
+// 隐藏 `X-Powered-By: Express`（P2-3）：这个头对功能零价值，只是白送一条
+// 「后端是什么框架、什么版本段」的指纹给扫描器。Express 的默认值是框架名，
+// 关掉它不影响任何路由/中间件行为。
+app.disable('x-powered-by');
 const server = createServer(app);
 /**
  * WebSocket 服务端。
@@ -554,6 +559,86 @@ app.use(compression({
   threshold: 1024, // 小于 1KB 的响应（health 之类）压了反而多耗 CPU
   filter: shouldCompress,
 }));
+
+// ── 安全响应头（P2-3）──────────────────────────────────────────────────
+// 243 实测：5 个常见安全头一个都没有，只有 `X-Powered-By: Express`。
+//
+// 为什么手写而不是 helmet：
+//   1. helmet 默认会下发 `script-src 'self'` / 无 `'unsafe-inline'`，
+//      而本项目的 Tailwind 运行时样式与 Vite 产物里的内联启动脚本都依赖内联，
+//      默认策略会**直接打掉现有页面**（白屏/样式全丢）；
+//   2. 本项目的 CSP 需要逐条定制（WS、blob 下载、Google Fonts），
+//      用 helmet 只能覆盖掉它的大半默认值，反而更难读。
+//
+// 顺序要求：必须在 `express.static` 与所有路由挂载**之前**注册，
+// 否则静态文件（提前 send 掉、不再回到中间件栈）拿不到这些头；
+// 同时要在 gzip 之后 —— 压缩中间件会在 setHeader 阶段读 `Content-Encoding`，
+// 头先写、压缩后写，语义更清晰，也不受 `Vary` 处理顺序影响。
+const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  // Vite 产物里的内联启动脚本（以及 /api/docs 的文档页）
+  "script-src 'self' 'unsafe-inline'",
+  // Tailwind 运行时注入的 <style> 与各处 React 内联 style；
+  // fonts.googleapis.com 是 client/index.html 里唯一的外部样式表，不放行会整站换字体（视觉回归）
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  // data:/blob: 用于头像、图表与「导出为文件」的 data URL
+  "img-src 'self' data: blob:",
+  "font-src 'self' data: https://fonts.gstatic.com",
+  // 同源 API + WebSocket（日志流/助手流式输出走 ws(s)://<同源>/ws）
+  "connect-src 'self' ws: wss:",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  // 同源 iframe（日志抽屉等）仍允许；不允许被第三方站点嵌入
+  "frame-ancestors 'self'",
+].join('; ');
+
+/**
+ * 请求是否「已经是 HTTPS」。
+ *
+ * 为什么要判断而不是无条件下发 HSTS：tailnet 内是纯 http 部署，
+ * 浏览器一旦收到 HSTS 就会把该域名**永久**（max-age 期间）改写成 https，
+ * 而那里根本没有 TLS 监听 —— 等于把人锁在门外，且清不掉（只能清浏览器缓存）。
+ * 所以只在真正走 TLS（或反代声明了 X-Forwarded-Proto=https）时下发。
+ */
+function requestIsSecure(req) {
+  if (req.secure) return true;
+  const xfp = req.headers?.['x-forwarded-proto'];
+  if (typeof xfp !== 'string') return false;
+  // 多级代理时会得到 "https, http" 这样的列表，任一为 https 即视为 https
+  return xfp.split(',').some((p) => p.trim().toLowerCase() === 'https');
+}
+
+function securityHeadersMiddleware(req, res, next) {
+  applySecurityHeaders(req, res);
+  next();
+}
+
+/**
+ * 给响应挂上全部安全头（幂等，可重复调用）。
+ *
+ * 单独抽出来是因为它有两个调用点：正常的头中间件，以及**错误中间件**。
+ * 为什么错误路径要再调一次：`express.json()` 挂在安全头中间件**之前**
+ * （顺序是：cors → express.json → 埋点 → gzip → 安全头），所以「请求体不是合法
+ * JSON」「body 超限」这类在 body-parser 阶段抛出的错误会直接跳到错误中间件，
+ * 根本不经过安全头中间件 —— 实测 400 响应上确实一个安全头都没有。
+ */
+function applySecurityHeaders(req, res) {
+  // 禁止 MIME 嗅探：上传/日志内容里的 HTML 不会被当页面执行
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  // 同源 iframe 仍在用（日志抽屉），所以不是 DENY
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  // 显式关掉旧浏览器的 XSS 审计器：它已废弃，且会误杀正常内容
+  res.setHeader('X-XSS-Protection', '0');
+  res.setHeader('Content-Security-Policy', CONTENT_SECURITY_POLICY);
+  if (requestIsSecure(req)) {
+    // 不加 includeSubDomains：部署域名下可能还有别的 http 子域（如内网面板）
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000');
+  }
+}
+
+app.use(securityHeadersMiddleware);
 
 // 生产模式：托管前端静态文件
 if (process.env.NODE_ENV === 'production') {
@@ -851,6 +936,9 @@ const defaultSettings = {
   // 容器日志实时错误提醒（增量 tail，命中 ERROR/FATAL 立即弹框）
   containerLogWatchEnabled: true,
   containerLogWatchInterval: 5000,    // ms，实时轮询间隔
+  // 容器日志的告警级别（弹窗）。v1.7.1 之前只被 `||` 兜底读过、没有默认值，
+  // 导致 PUT /api/settings 的副作用矩阵漏了它；补进 defaultSettings 后能被 schema 覆盖。
+  containerLogWatchLevels: ['ERROR', 'FATAL'],
   // 健康检查过滤：退出超过 N 小时的容器算历史遗留，不进「问题容器」
   // （0 = 不过滤，全都报）。生产上 51 个"问题"里 41 个是几个月前退出的旧容器。
   containerHealthStaleHours: 24,
@@ -1455,8 +1543,13 @@ export async function persistLogRecord(log, source = null) {
     await insertLogRecord({
       id: log.id || uuidv4(),
       machine_id: machineId,
-      source_type: 'file',
-      source_name: source?.name || log.source || 'unknown',
+      // 来源类型跟着日志记录走：文件采集的 entry 没有 source_type 字段（保持 'file'），
+      // 容器实时告警入流的那批带 `source_type: 'container'` —— 以前这里写死 'file'，
+      // 结果容器日志进库后来源被标成文件源，日志页的来源筛选对不上。
+      source_type: log.source_type || 'file',
+      // 同理：容器日志的 source_name 是容器名（log.source_name），
+      // 不能拿「docker 源名」覆盖掉，否则日志页按容器筛不出来
+      source_name: log.source_name || source?.name || log.source || 'unknown',
       content: log.message || log.raw || '',
       severity: (log.level || 'info').toLowerCase(),
       timestamp: log.timestamp ? Math.floor(new Date(log.timestamp).getTime() / 1000) : Math.floor(Date.now() / 1000),
@@ -1487,7 +1580,10 @@ function saveLog(log, source = null) {
   // 🚀 日志持久化到数据库（可选）
   const settings = ensureSettings();
   if (settings.logPersistence) {
-    const levels = settings.logPersistenceLevels || ['ERROR', 'FATAL', 'WARN'];
+    // 存量脏数据自愈（P2-4 的配对方）：243 上已被写成小写/非法级别的
+    // logPersistenceLevels 如果直接 includes()，会让持久化静默一条不落。
+    // normalizeStoredLevels 把大小写归一、丢掉非法项，fallback 到默认三级。
+    const levels = normalizeStoredLevels(settings.logPersistenceLevels, ['ERROR', 'FATAL', 'WARN']);
     if (levels.includes(log.level)) {
       // 不 await：saveLog 在 chokidar 回调这类同步路径上被逐行调用，
       // 阻塞会把采集拖成串行。持久化失败由 persistLogRecord 自己记账（见 P0-2）。
@@ -1930,10 +2026,37 @@ function createContainerLogWatcher() {
       broadcast({ type: 'container_log_alert', data: alert });
       console.log(`[LogWatch] ⚠️ ${alert.containerName} [${alert.level}] ${String(alert.content).slice(0, 120)}`);
     },
+    /**
+     * 任务 3（P3-1）：告警行**同时**写进「日志流」。
+     *
+     * 修的是什么：243 上日志流页面显示「共 0 条 / 暂无日志数据」，
+     * 而 `docker logs openlog` 里明明有 197 条 ERROR/WARN —— 巡检抓到了、也弹了
+     * toast，但这些行从来没进过 `logs` 环形缓冲，页面自然是空的。
+     *
+     * 去重由 watcher 负责（同一 容器+指纹+原始行 30 分钟内只入流一次，
+     * 否则 5s 一轮的重复 ERROR 会每秒刷满列表）；这里只做「落库 + 推送」，
+     * 两者与文件采集共用同一套 `saveLog()` / `broadcast({type:'log'})`，
+     * 所以日志页的等级筛选、搜索、来源字段对容器日志同样生效。
+     */
+    onStreamLog: (entry) => {
+      // autoAnalysis 关掉：容器错误已经有巡检告警 + AI 分析那条独立链路，
+      // 这里再排一次队会让同一个 ERROR 被分析两遍（LLM 成本翻倍）。
+      saveLog(entry, {
+        id: entry.sourceId || 'default',
+        name: entry.sourceName || 'container',
+        autoAnalysis: false,
+      });
+      broadcast({ type: 'log', data: entry });
+    },
     onError: (msg) => console.warn(`[LogWatch] ${msg}`),
     intervalMs: Number(ensureSettings().containerLogWatchInterval) || 5000,
     // 实时提醒只看 ERROR/FATAL：WARN 太吵，交给定时巡检的等级配置
     levels: ensureSettings().containerLogWatchLevels || ['ERROR', 'FATAL'],
+    /**
+     * 日志流比 toast 宽一档：243 实测 `docker logs` 里 197 条 ERROR/WARN，
+     * 而日志页显示 0 条。WARN 不该弹窗打断人，但必须能在日志页里筛/搜出来。
+     */
+    streamLevels: ['ERROR', 'FATAL', 'WARN'],
   });
 }
 
@@ -3249,7 +3372,111 @@ app.use(gpuRouter);
 app.use((req, res, next) => {
   // 非 API 路径交回 Express 默认处理，保持原有行为不变
   if (!isApiPath(req.path)) return next();
-  res.status(404).json({ error: `接口不存在: ${req.method} ${req.path}` });
+  // P2-6：与统一错误契约同形状 —— `error` 是给人看的文案，`code` 是给程序判断的稳定标识
+  res.status(404).json({
+    error: `接口不存在: ${req.method} ${req.path}`,
+    code: 'NOT_FOUND',
+  });
+});
+
+// ─── 统一错误契约（P2-6）───────────────────────────────────────────────
+// 修的是什么：`PUT /api/settings` 发非法 JSON 时，body-parser 抛的错落到
+// Express 默认错误处理器 → 返回一份 **HTML** 400 错误页。前端 `apiFetch` 无条件
+// `JSON.parse(res.text())`，于是「请求体写错了」被报成 `Unexpected token <`。
+// 同一个坑在 404（已由上面兜底）、429（英文文案）上各踩过一次。
+//
+// 契约：`/api/*` 与 `/ws*` 一律 JSON `{ error, code?, detail? }`。
+//   · `error`   —— 中文可读文案（前端已按这个字段解析，**必须保留**）
+//   · `code`    —— 稳定标识，客户端据此分支（INVALID_JSON / PAYLOAD_TOO_LARGE / …）
+//   · `detail`  —— 仅 4xx 且确有必要时出现；5xx 绝不带任何内部细节
+//
+// 位置：必须注册在**所有**路由与 JSON 404 之后（错误中间件靠 `next(err)` 触发，
+// 放在前面会被正常请求流跳过；放在 404 之后才能兜住 404 之后的 gpu 路由）。
+
+/** body-parser（express.json）的错误类型 → 契约化的状态码/编码/文案 */
+const API_ERROR_TYPE_MAP = {
+  // 请求体不是合法 JSON（最常见的「手写 curl 少了个引号」）
+  'entity.parse.failed': { status: 400, code: 'INVALID_JSON', error: '请求体不是合法 JSON' },
+  // 超过 express.json({ limit: '10mb' })
+  'entity.too.large': { status: 413, code: 'PAYLOAD_TOO_LARGE', error: '请求体超过允许大小（上限 10MB）' },
+  // Content-Encoding 不支持（例如客户端擅自 gzip 了 body）
+  'encoding.unsupported': { status: 415, code: 'UNSUPPORTED_ENCODING', error: '不支持的请求体编码' },
+  // 客户端中途断开
+  'request.aborted': { status: 400, code: 'REQUEST_ABORTED', error: '请求在完成前被中断' },
+};
+
+/** 从错误对象上取 HTTP 状态码：只接受 4xx/5xx 的整数，其余一律 500 */
+function resolveErrorStatus(err) {
+  const raw = err?.status ?? err?.statusCode;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 400 && n <= 599 ? n : 500;
+}
+
+/**
+ * 错误对象 → `{ status, body }`。
+ *
+ * 纯函数（不碰 req/res），`error-contract.test.js` 之外的单测也能直接调。
+ */
+function buildApiErrorBody(err, status) {
+  const mapped = API_ERROR_TYPE_MAP[err?.type];
+  if (mapped) {
+    return {
+      status: mapped.status,
+      body: { error: mapped.error, code: mapped.code, detail: err?.message || undefined },
+    };
+  }
+  if (status >= 500) {
+    // 5xx 只回一个固定文案：SQL 语句、文件路径、内部地址一律留在日志里
+    return { status, body: { error: '服务器内部错误', code: 'INTERNAL_ERROR' } };
+  }
+  if (status === 429) {
+    // 限流器自己已经直接 res.json（中文文案 + Retry-After 头），这里只保证
+    // 「错误路径上的 429」也是同一形状，不重复改文案
+    const body = { error: err?.message || '请求过于频繁，请稍后重试', code: 'RATE_LIMITED' };
+    if (err?.retryAfter) body.retryAfter = Number(err.retryAfter);
+    return { status, body };
+  }
+  const CODE_BY_STATUS = {
+    400: 'BAD_REQUEST',
+    401: 'UNAUTHORIZED',
+    403: 'FORBIDDEN',
+    404: 'NOT_FOUND',
+    405: 'METHOD_NOT_ALLOWED',
+    409: 'CONFLICT',
+    415: 'UNSUPPORTED_MEDIA_TYPE',
+  };
+  return {
+    status,
+    body: { error: err?.message || '请求失败', code: CODE_BY_STATUS[status] || 'CLIENT_ERROR' },
+  };
+}
+
+app.use((err, req, res, next) => {
+  // 响应已经开始发送（流式响应中途出错）：交给 Node/Express 默认处理，
+  // 再写头只会抛 ERR_HTTP_HEADERS_SENT 掩盖真正的错误
+  if (res.headersSent) return next(err);
+  // 非 API 路径（SPA 深链、静态资源）保持原有 HTML 行为：
+  //   · 生产模式里 GET 深链由前面的 app.get('*') 兜到 index.html，根本走不到这里；
+  //   · 其它方法/其它错误交给 Express 默认处理器 —— 不能 JSON 化，否则
+  //     浏览器直接访问时看到的是一坨 JSON 而不是错误页。
+  if (!isApiPath(req.path)) return next(err);
+
+  const status = resolveErrorStatus(err);
+  const { status: finalStatus, body } = buildApiErrorBody(err, status);
+
+  if (finalStatus >= 500) {
+    // 完整堆栈/底层错误只进日志（这是排查的唯一入口），响应里一个字都不带
+    console.error(`[Error] ${req.method} ${req.originalUrl || req.url} → ${finalStatus}:`, err);
+  } else {
+    console.warn(`[Error] ${req.method} ${req.originalUrl || req.url} → ${finalStatus}: ${errorMessage(err)}`);
+  }
+
+  // body-parser 阶段的错误跳过了安全头中间件，这里补一次（幂等）
+  applySecurityHeaders(req, res);
+  res.status(finalStatus);
+  // 错误响应绝不能被缓存（否则一个 400 会被后续同 URL 请求反复命中）
+  res.setHeader('Cache-Control', 'no-store');
+  res.json(body);
 });
 
 // ========================================

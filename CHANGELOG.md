@@ -5,6 +5,65 @@
 
 ---
 
+## v1.7.2 — 2026-11-29
+
+v1.7.1 结余的 7 条（P2-3 / P2-4 / P2-6 / P3-1 / P3-4 / P3-5 / P3-8）全部修完。**4 个并行代理**按文件所有权切分，零冲突合并。
+
+### 安全与契约
+
+- **P2-3 安全响应头**：`X-Content-Type-Options: nosniff`、`X-Frame-Options: SAMEORIGIN`、`Referrer-Policy: no-referrer`、
+  `X-XSS-Protection: 0`、`Content-Security-Policy`，`app.disable('x-powered-by')`。
+  HSTS **只在 `req.secure` 或 `X-Forwarded-Proto=https` 时下发** —— tailnet 是 http，无条件下发会把浏览器永久锁死在 https。
+  安全头在**错误路径上也会补**（`express.json` 位于中间件之前，body-parser 的 400/413 原本会绕过所有头，这是修掉的顺序缺陷）。
+  CSP 逐条核过源码：无外部脚本、样式全部自源或内联、WS 同源、图片只有 data URL、markdown 渲染器已剥掉 `<img>`；
+  唯一额外放行是 `client/index.html` 里的 Google Fonts（删掉不影响功能，只会退回系统字体）。
+- **P2-6 错误契约**：统一错误中间件 —— `/api/*` 与 `/ws` 一律 JSON `{ error, code, detail? }`；
+  `entity.parse.failed` → 400 `INVALID_JSON`（不再返回 HTML 400）、`entity.too.large` → 413、`encoding.unsupported` → 415、
+  `request.aborted` → 400、429 → `RATE_LIMITED`、5xx → 固定「服务器内部错误」且 stack/SQL 只进日志；
+  未知 API → 404 `NOT_FOUND`（带 METHOD + path）；非 API 路径 `next(err)` 交回默认处理器，SPA 深链不被截断。
+- **P2-4 设置写入 schema**：30 个设置键的类型/范围/枚举白名单，`__proto__`/`constructor`/`prototype` 在 7 种层级（含数组元素、嵌套对象、深两层）一律 400；
+  未知键 400；**整体拒绝**（部分合法 + 部分非法 → 全不写），避免「响应 success 但配置少半边」的静默失效；
+  合并改为 `Object.assign(Object.create(null), …)` + 白名单显式赋值；顺带修掉 `containerLogWatchLevels` 漏在副作用矩阵外的 bug。
+  另加「缺登记就红」的完整性测试：以后新增 `defaultSettings` 键忘了登记 schema，PUT 会 400 且测试失败。
+
+### 日志与界面
+
+- **P3-1 巡检日志进日志流**：`container-log-watch` 新增 `onStreamLog` 回调与 `streamLevels`，`index.js` 接线到 `saveLog()` + `broadcast()`；
+  去重键 = `容器 + 消息指纹 + 行 sha1`，TTL 30 分钟、上限 500 条 —— 巡检每 5s 拉同一批 ERROR，**同一条只入流一次**。
+  默认 `ERROR/FATAL/WARN` 入流、仍只有 `ERROR/FATAL` 弹窗（243 的 197 条 WARN/ERROR 终于能在日志页看到，且不刷 toast）。
+  `persistLogRecord` 的 `source_type`/`source_name` 改为跟随日志记录（容器日志不再被标成文件源）。
+- **P3-4 `generate-sample` 支持 `count`**：body 优先、query 兜底，严格整数判定（`parseInt('5abc')` 不再被当成 5），
+  1–1000 生效、>1000 截断并返回 `truncated: true` + `requested: n`，非法回退随机 5–14。顺手排查同文件其它接口，无同类问题。
+- **P3-8 日志分页**：`PAGE_SIZE=100` + 「加载更多」；WS 实时行独立成 `liveLogs`（cap 500）渲染在顶部，
+  **实时插入不改变 offset 语义**；`generation + seq` 双校验丢弃过期响应；到底显示「已到末尾（共 N 条）」。
+- **P3-5 CPU 口径同源**：顶栏（`GlobalStatusBar`）成为本机 `/api/monitor/stats` 的唯一生产者，仪表盘消费同一份快照
+  （`useSyncExternalStore` 单例 store），`sampledAt` 就是「同一次采样」的断言 key；本机 stats 请求量减半。
+
+### 接线与清理（本次一并完成）
+
+- `saveLog` 接 `normalizeStoredLevels`：243 上已被写成小写/非法级别的 `logPersistenceLevels` 现在会归一、丢非法项、回退默认三级，
+  不再因为 `includes()` 匹配不上而静默一条不落（存量脏数据自愈）。
+- `containerLogWatchLevels` 补进 `defaultSettings`（此前只被 `||` 兜底读，schema 与副作用矩阵都覆盖不到）。
+- 把 P3-5 的共享 store 从 `GlobalStatusBar.tsx` 拆到 `utils/monitorSnapshot.ts`：组件文件只导出组件，
+  消除 4 条 `react-refresh/only-export-components` 告警；`MonitorStatsResponse` 类型一并迁移（去掉 `utils ← components` 反向依赖）。
+- 修一处自己引入的 flaky：`ai-shell` 心跳测试用 45ms 睡眠只够触发 2 次 10ms 心跳，全量并行时会漂成 1 次；
+  改为 150ms，断言仍只要求 ≥2。
+
+### 未做（下版）
+
+| 项 | 说明 |
+|---|---|
+| `routes/**` 68 处 `res.status(500).json({ error: err.message })` | 仍会把底层英文错误直接回前端且无 `code`；要 100% 统一得逐路由改，跨 20+ 文件 |
+| `routes/k8s-ops.js:725` 路由级错误中间件 | 先于全局中间件接管 parse 错误，缺 `code: 'INVALID_JSON'` |
+| `streamLevels` 硬编码 | 容器日志入流级别固定为 `ERROR/FATAL/WARN`，未做成设置项（避免动 schema 白名单） |
+| `generate-sample count=1000` | 逐条 `saveLog` + 1000 次 WS 广播是明显写放大；建议批量写或把上限降到 500 |
+| 远程设备 CPU 口径 | P3-5 只让**本机**同源；远程仍是顶栏与 Dashboard 各解析一次 |
+
+### 验证
+
+- 全量 **4484 通过 + 1 跳过**（202 文件）；server/client lint 0/0；build ✅
+- 新增用例 121 条（安全头 11 / 错误契约 10 / 巡检入流 16 / 设置 schema 62 / 分页 6 / CPU 同源 3 / generate-sample 13）
+
 ## v1.7.1 — 2026-11-29
 
 243 生产测试报告（`openlog-243-测试报告.md`，20 条有效缺陷）的修复版。**7 项由 6 个并行代理同时完成**，逐条对应报告编号。

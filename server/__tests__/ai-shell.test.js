@@ -369,8 +369,9 @@ describe('runAgent —— 多步 agent 循环', () => {
   it('长命令心跳：跑满 heartbeatMs 推 command_progress，命令结束后不再推', async () => {
     const { events, send } = collector();
     const exec = vi.fn(async () => {
-      // 挂 45ms，足够触发两次 10ms 的心跳
-      await new Promise((resolve) => setTimeout(resolve, 45));
+      // 挂 150ms：全量测试并行时 setTimeout 会漂移，45ms 只能勉强触发 2 次，
+      // 偶发跑成 1 次（flaky）。这里留 15 倍的余量，断言仍然只要求 >=2。
+      await new Promise((resolve) => setTimeout(resolve, 150));
       return { success: true, stdout: 'slow', stderr: '', exitCode: 0 };
     });
     const result = await runAgent({

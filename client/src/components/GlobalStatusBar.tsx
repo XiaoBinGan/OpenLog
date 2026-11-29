@@ -6,20 +6,17 @@ import { summarizeDisks } from '../utils/diskUsage';
 import { useState } from 'react';
 import { usePolling } from '../utils/usePolling';
 import NotificationCenter from './NotificationCenter';
+import {
+  useMonitorSnapshot,
+  monitorDeviceKey,
+  publishMonitorSnapshot,
+  type MonitorStatsResponse,
+} from '../utils/monitorSnapshot';
 
 interface QuickStats {
   cpu: number;
   memory: number;
   disk: number;
-}
-
-/**
- * /api/monitor/stats（本机）—— 服务端始终返回结构化格式。
- */
-interface MonitorStatsResponse {
-  cpu?: { load?: number; cores?: number[] };
-  memory?: { used: number; total?: number };
-  disk?: { name?: string; used?: number; total?: number; usePercent?: number }[];
 }
 
 /**
@@ -33,12 +30,43 @@ interface RemoteStatsResponse {
   disk?: number | string | { used?: number; total?: number }[];
 }
 
+// ─── 共享监控快照（243 报告 P3-5）────────────────────────────────────────
+//
+// 现象：同一屏上顶栏显示 `CPU: 4.5%`，仪表盘卡片显示 `2.7%`。
+//
+// 根因不是解析口径，而是**两份数据**：GlobalStatusBar 和 Dashboard 各自每 5s
+// 请求一次 /api/monitor/stats，两次请求的打点时刻差了几百毫秒到几秒，采样结果
+// 本来就不可能相等。只要还是两次请求，任何「对齐小数位」的修补都治不好。
+//
+// 修法：把「当前设备的监控快照」提成一个模块级单例 store，
+//   - GlobalStatusBar 是唯一生产者（它本来就每 5s 轮询一次，职责不变）；
+//   - Dashboard 只消费同一份快照，不再自己请求本机 stats；
+//   - `sampledAt` 就是「同一次采样」的断言 key：两处渲染出的数字来自同一个对象，
+//     所以任何一次渲染里两边必然相等。
+//
+// 为什么用 useSyncExternalStore 而不是新建 Context Provider：顶栏是 Layout 的直接
+// 子节点、仪表盘在 <Outlet /> 里，两者是兄弟；用 Context 得改 Layout/Provider 层级，
+// 会牵到其它页面与 Provider 顺序。单例 store 的改动面只有「谁发布、谁消费」两处，
+// 且不引入任何新依赖。
+
+
+
+const EMPTY_QUICK_STATS: QuickStats = { cpu: 0, memory: 0, disk: 0 };
+
 export default function GlobalStatusBar({ demo = false }: { demo?: boolean }) {
   const { selectedDevice, setSelectedDevice, devices, isRemote, getDeviceStatusColor } = useDevice();
-  const [stats, setStats] = useState<QuickStats>({ cpu: 0, memory: 0, disk: 0 });
   const [showDropdown, setShowDropdown] = useState(false);
 
+  const deviceKey = monitorDeviceKey(isRemote, selectedDevice.id);
+  const monitorSnapshot = useMonitorSnapshot();
+  // 快照还是别的设备的（刚切设备 / 首次还没采到）→ 当作「无数据」，
+  // 宁可显示 0.0% 也不显示上一台机器的数字
+  const stats: QuickStats = monitorSnapshot.deviceKey === deviceKey
+    ? { cpu: monitorSnapshot.cpu, memory: monitorSnapshot.memory, disk: monitorSnapshot.disk }
+    : EMPTY_QUICK_STATS;
+
   // 获取快速统计（页面隐藏时暂停，切回来立刻补一次）
+  // P3-5：这里同时是「唯一采样点」—— 解析结果发布到共享快照，仪表盘读同一份。
   usePolling(async () => {
     try {
       if (isRemote) {
@@ -75,7 +103,7 @@ export default function GlobalStatusBar({ demo = false }: { demo?: boolean }) {
           }
         }
 
-        setStats({ cpu, memory, disk });
+        publishMonitorSnapshot({ deviceKey, cpu, memory, disk, payload: null });
       } else {
         // 轮询失败时静默跳过（保留原有的诊断日志），不抛到外层
         const data = await apiFetch<MonitorStatsResponse>('/api/monitor/stats').catch((err: unknown) => {
@@ -84,11 +112,14 @@ export default function GlobalStatusBar({ demo = false }: { demo?: boolean }) {
         });
         if (!data) return;
         const disks = data.disk ?? [];
-        setStats({
+        publishMonitorSnapshot({
+          deviceKey,
           cpu: data.cpu?.load || 0,
           memory: data.memory ? (data.memory.used / (data.memory.total || 1)) * 100 : 0,
           // 服务端已去重，这里再兜一层（旧版服务端 / 重复 bind mount 都不会算成 >100%）
           disk: summarizeDisks(disks).percent,
+          // 原始响应一并发布：仪表盘卡片的 used/total、分区明细、gpus 都来自它
+          payload: data,
         });
       }
     } catch {
@@ -115,7 +146,16 @@ export default function GlobalStatusBar({ demo = false }: { demo?: boolean }) {
 
       {/* 快速统计 - 中间 */}
       <div className="flex items-center gap-6 text-sm ml-auto">
-        <div className="flex items-center gap-1.5">
+        {/* P3-5：CPU 数字来自共享快照（与仪表盘卡片同一个对象 / 同一个 sampledAt），
+            title 里标出采样时刻 —— 「两处数字为什么必须一样」是可验证的。 */}
+        <div
+          className="flex items-center gap-1.5"
+          data-testid="global-status-cpu"
+          data-sampled-at={monitorSnapshot.sampledAt || undefined}
+          title={monitorSnapshot.sampledAt
+            ? `采样于 ${new Date(monitorSnapshot.sampledAt).toLocaleTimeString('zh-CN')}`
+            : '等待首次采样'}
+        >
           <Cpu className={`w-4 h-4 ${stats.cpu > 80 ? 'text-red-400' : stats.cpu > 50 ? 'text-yellow-400' : 'text-accent-400'}`} />
           <span className="text-dark-400">CPU:</span>
           <span className={`font-mono font-semibold ${stats.cpu > 80 ? 'text-red-400' : stats.cpu > 50 ? 'text-yellow-400' : 'text-dark-200'}`}>

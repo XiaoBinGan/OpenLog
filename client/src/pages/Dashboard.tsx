@@ -19,6 +19,8 @@ import { apiFetch } from '../api/client';
 
 import type { MonitorStats, MonitorHistory, Log, RemoteServer } from '../types';
 import { summarizeDisks } from '../utils/diskUsage';
+// P3-5：顶栏（GlobalStatusBar）是本机监控的唯一采样点，卡片读同一份共享快照
+import { monitorDeviceKey, useMonitorSnapshot } from '../utils/monitorSnapshot';
 
 // ─── Panel drag-and-drop system ───────────────────────────────────────────
 
@@ -159,6 +161,12 @@ function DraggablePanel({
 export default function Dashboard() {
   const { selectedDevice, isRemote } = useDevice();
 
+  // P3-5：顶栏与卡片「同屏不同数」的修法 —— 两边读同一份快照。
+  // 本机 stats 不再由本页请求（见下面 fetchDeviceData 的 local 分支）：
+  // 顶栏每 5s 采样一次并发布，这里只消费，所以任何一次渲染里两处百分比必然相等。
+  const monitorSnapshot = useMonitorSnapshot();
+  const sharedDeviceKey = monitorDeviceKey(isRemote, selectedDevice.id);
+
   const [stats, setStats] = useState<MonitorStats | null>(null);
   const [history, setHistory] = useState<MonitorHistory[]>([]);
   const [recentLogs, setRecentLogs] = useState<Log[]>([]);
@@ -238,13 +246,14 @@ export default function Dashboard() {
     const fetchDeviceData = async () => {
       try {
         if (!isRemote) {
-          // 本机设备 - 使用 HTTP 轮询，与 GlobalStatusBar 保持一致
-          const [statsData, historyData, logsData] = await Promise.all([
-            apiFetch<MonitorStats>('/api/monitor/stats'),
+          // P3-5：本机 stats **不在这里请求**。
+          // 以前 Dashboard 与顶栏各请求一次 /api/monitor/stats，两次采样时刻不同，
+          // 于是出现「顶栏 4.5% / 卡片 2.7%」。现在本机 stats 由顶栏统一采样、
+          // 发布到共享快照，本页只拉历史曲线和最近日志（下面那个 effect 消费快照）。
+          const [historyData, logsData] = await Promise.all([
             apiFetch<MonitorHistory[]>('/api/monitor/history?limit=30'),
             apiFetch<{ logs: Log[] }>('/api/logs?limit=10'),
           ]);
-          setStats(statsData);
           setHistory(historyData);
           setRecentLogs(logsData.logs || []);
         } else {
@@ -341,7 +350,9 @@ export default function Dashboard() {
     
     fetchDeviceData();
     
-    // HTTP 轮询，与 GlobalStatusBar 保持一致（页面隐藏时不发请求，省带宽/CPU）
+    // HTTP 轮询（页面隐藏时不发请求，省带宽/CPU）。
+    // P3-5：本机 stats 由顶栏（GlobalStatusBar）统一采样后发布，这里只轮询
+    // 历史曲线 / 最近日志；数值口径不再有第二个采样点。
     const pollInterval = setInterval(() => {
       if (!document.hidden) fetchDeviceData();
     }, 5000);
@@ -367,6 +378,24 @@ export default function Dashboard() {
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps -- 只依赖稳定字段而非整个对象：依赖整个对象会在每次 render 重跑（对象未 memo 化），导致重复请求甚至死循环
   }, [selectedDevice.id, isRemote]);
+
+  /**
+   * P3-5：消费顶栏发布的监控快照（本机）。
+   *
+   * 快照对象每次采样都是新的（sampledAt 一起变），所以这里每 5s 跟着更新一次，
+   * 节奏与改造前「自己每 5s 请求一次」完全一致 —— 只是数据源从「本页的请求」
+   * 换成了「顶栏的请求」，于是卡片和顶栏永远来自同一次采样。
+   *
+   * deviceKey 不匹配时不写：刚切设备的瞬间快照还是上一台的，
+   * 宁可短暂显示 loading，也不显示别的机器的 CPU。
+   */
+  useEffect(() => {
+    if (isRemote) return;
+    if (monitorSnapshot.deviceKey !== sharedDeviceKey) return;
+    if (monitorSnapshot.sampledAt === 0) return;
+    // 顶栏发布的是 /api/monitor/stats 的原始响应；卡片侧所有字段都做了空值兜底
+    setStats(monitorSnapshot.payload as MonitorStats | null);
+  }, [monitorSnapshot, isRemote, sharedDeviceKey]);
 
   const formatPercent = (val: number | undefined | null) => {
     if (val === undefined || val === null || isNaN(val)) return '0.0';
@@ -415,8 +444,10 @@ export default function Dashboard() {
       case 'stats-cards':
         return (
           <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-            {/* CPU */}
-            <div className="glass rounded-xl p-4">
+            {/* CPU —— P3-5：本机走共享快照（stats 由顶栏发布的 payload 填充），
+                所以这里的百分比与顶栏 CPU 是同一个 sampledAt 的同一个数 */}
+            <div className="glass rounded-xl p-4" data-testid="dashboard-cpu"
+              data-sampled-at={!isRemote && monitorSnapshot.sampledAt ? monitorSnapshot.sampledAt : undefined}>
               <div className="flex items-center justify-between mb-2">
                 <Cpu className="w-5 h-5 text-accent-500" />
                 <span className="text-xs text-dark-400">CPU</span>
