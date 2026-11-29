@@ -27,6 +27,8 @@
 
 | 归档文件 | 镜像 | 镜像 ID | commit | 大小 | 归档时间 | SHA256 | 备注 | 位置 |
 |---|---|---|---|---|---|---|---|---|
+| `openlog-4b71f31f-20261129-203046.tar.gz` | `openlog:4b71f31f` | `-` | `4b71f31f` | 197M | 2026-11-29 20:30 | `88cb44ca193c…` | 最新（linux/amd64）**v1.7.4**：generate-sample 恢复持久化/分析副作用 + docker 死路由清理（含 DELETE 误删回归修复） | 本地 + 离线包 |
+| `openlog-4b71f31f-20261129-203148.tar.gz` | `openlog:4b71f31f` | `-` | `4b71f31f` | 188M | 2026-11-29 20:31 | `dd91e9abe768…` | 同上（linux/arm64） | 本地 + 离线包 |
 | `openlog-baf7c7ab-20261129-201216.tar.gz` | `openlog:baf7c7ab` | `-` | `baf7c7ab` | 197M | 2026-11-29 20:12 | `21e12e8d258c…` | 最新（linux/amd64）**v1.7.3**：82 处 5xx 契约 / streamLevels 设置化 / generate-sample 批量写 / 远程 CPU 同源 | 本地 + 离线包 |
 | `openlog-baf7c7ab-20261129-201316.tar.gz` | `openlog:baf7c7ab` | `-` | `baf7c7ab` | 188M | 2026-11-29 20:13 | `af13428cef5e…` | 同上（linux/arm64） | 本地 + 离线包 |
 | `openlog-f456f16b-20261129-191447.tar.gz` | `openlog:f456f16b` | `08495d99032d` | `f456f16b` | 197M | 2026-11-29 19:14 | `fc669fa9d01b…` | 最新（linux/amd64）**v1.7.2**：安全头 / 错误契约 / 设置 schema / 巡检入流 / 日志分页 / CPU 同源 | 本地 + 离线包 |
