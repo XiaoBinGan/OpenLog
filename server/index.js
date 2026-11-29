@@ -31,7 +31,12 @@ import { dedupeDisks } from './disk-utils.js';
 import { applyPatrolResults } from './patrol-cache.js';
 import gpuRouter from './routes/gpu.js';
 import skillsRouter from './routes/skills.js';
-import createMonitorRouter, { collectSystemStats } from './routes/monitor.js';
+import createMonitorRouter, { collectSystemStats, createStatsCache } from './routes/monitor.js';
+import {
+  LOCAL_DEVICE_KEY,
+  capacitySettingsForDevice,
+  withDeviceCapacityThresholds,
+} from './capacity-alerts.js';
 import { createTsdbSubsystem } from './tsdb/index.js';
 import { createPrometheusRouter } from './routes/prometheus.js';
 import { validateQueryArgs as validateMetricQuery, summarizeQueryResult } from './tsdb/ai-tools.js';
@@ -963,6 +968,10 @@ const defaultSettings = {
   capacityAlertMemoryPercent: 90,
   capacityAlertDiskPercent: 80,
   capacityAlertSnoozeMinutes: 60,
+  // 按设备覆盖阈值：`{ "local": { "memoryPercent": 95 }, "remote:<serverId>": { "diskPercent": 85 } }`。
+  // 空对象 = 所有设备都用上面两个全局值。键的口径与前端 utils/monitorSnapshot.ts 的
+  // monitorDeviceKey() 一致，服务端在 capacity-alerts.js 里按同一个键查。
+  capacityAlertOverrides: {},
   // 运维助手上下文配置（默认值与 server/routes/context-config.js 保持一致）
   // 为什么要落到设置里：原先只能靠环境变量，改一次要重启容器，界面上也看不到用量。
   assistantContext: {
@@ -2176,7 +2185,33 @@ app.use(createLogsRouter({ logs, ensureSettings, saveLog, saveLogBatch, broadcas
 
 // ─── 系统监控路由（已抽到 server/routes/monitor.js）────────────────────────
 // monitorHistory 由下方 startMonitor() 的定时器写入，这里通过工厂注入
-app.use(createMonitorRouter({ monitorHistory, ensureSettings }));
+//
+// 容量告警的「判定调用处」就是这里：collectSystemStats() 读的是两个**扁平**的全局阈值
+// 字段，它自己不知道这次采样是哪台设备。设备标识（'local'）和覆盖表
+// （capacityAlertOverrides）只有 index.js 知道，所以在把 settings / 采集结果交给
+// 监控子系统之前先折进本机覆盖值，并在告警条目上补 thresholdSource：
+//   · 覆盖值 → 阈值本身变了（95% 的机器不再每轮都刷）；
+//   · 来源标记 → 弹窗能说清「内存 95%（本机覆盖）」还是「内存 90%（全局）」。
+// 原始 settings 不动：设置页 GET 回来仍然是「全局值 + 覆盖表」。
+const monitorSettingsView = () => capacitySettingsForDevice(ensureSettings(), LOCAL_DEVICE_KEY);
+
+/**
+ * 采一次本机指标，并把「本次生效阈值 + 来源」标在容量告警上。
+ * 独立成函数是因为两条路径都要用：/api/monitor/stats（经 statsCache）与 TSDB 自采集。
+ */
+async function collectLocalSystemStats(settings) {
+  const raw = settings || ensureSettings() || {};
+  const stats = await collectSystemStats({ settings: capacitySettingsForDevice(raw, LOCAL_DEVICE_KEY) });
+  return withDeviceCapacityThresholds(stats, raw, LOCAL_DEVICE_KEY);
+}
+
+app.use(createMonitorRouter({
+  monitorHistory,
+  ensureSettings: monitorSettingsView,
+  // statsCache 的 collect 由 index.js 提供：monitor.js 的 3s TTL / 单飞 / 失败退避不变，
+  // 只是真正"采一次"的那一步换成了带设备覆盖的版本。
+  statsCache: createStatsCache({ collect: ({ settings } = {}) => collectLocalSystemStats(settings) }),
+}));
 
 // ─── 时序库（Prometheus 兼容）───────────────────────────────────────────────
 // TSDB 子系统：抓取 / 存储 / PromQL / 规则告警 / 暴露格式。
@@ -2196,7 +2231,9 @@ async function refreshSystemStats() {
   const t = Date.now();
   if (systemStatsCache.stats && t - systemStatsCache.at < SYSTEM_STATS_TTL) return systemStatsCache.stats;
   try {
-    systemStatsCache.stats = await collectSystemStats({ settings: ensureSettings() });
+    // 与 /api/monitor/stats 同一口径（本机覆盖生效）：TSDB 把 capacityAlerts 导出成指标，
+    // 两条路径用不同阈值会让「页面弹了 / 指标没涨」这种对不上的现象出现。
+    systemStatsCache.stats = await collectLocalSystemStats();
     systemStatsCache.at = t;
   } catch (err) {
     console.warn('[TSDB] 系统指标采集失败:', errorMessage(err));

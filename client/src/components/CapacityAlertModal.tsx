@@ -22,6 +22,7 @@ import { apiFetch } from '../api/client';
 import {
   DEFAULT_SNOOZE_MINUTES,
   MIN_REPEAT_MINUTES,
+  effectiveThresholdFor,
   hasCritical,
   loadSnoozeStore,
   pruneStore,
@@ -242,6 +243,17 @@ export default function CapacityAlertModal({
                   </span>
                 </div>
                 <div className="mt-0.5 text-xs text-dark-500">{a.detail}</div>
+                {/*
+                 * 生效阈值 + 来源：阈值可以按设备覆盖（设置 → 容量告警 → 按设备覆盖）。
+                 * 只说"阈值 95%"是不够的 —— 用户需要知道这个 95 是全局设的还是给这台机器单独设的，
+                 * 否则会去设置页改全局值却改不动它。格式由 utils/capacityAlert.ts 统一给出。
+                 */}
+                <div
+                  className="mt-0.5 text-xs text-dark-600"
+                  data-testid="capacity-alert-threshold-source"
+                >
+                  生效阈值：{effectiveThresholdFor(a).label}
+                </div>
                 {/* 进度条：直观看出离满还有多少 */}
                 <div className="mt-1.5 h-1.5 rounded-full bg-dark-700 overflow-hidden">
                   <div

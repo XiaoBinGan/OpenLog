@@ -270,3 +270,79 @@ describe('健壮性', () => {
     expect(document.body.textContent).toBe('');
   });
 });
+
+/**
+ * 生效阈值 + 来源（按设备覆盖阈值）
+ *
+ * 为什么要显示来源：阈值可以按设备覆盖（设置 → 容量告警 → 按设备覆盖）。
+ * 只说「阈值 95%」时，用户会去设置页把全局值改成 95 却发现怎么改都没用 ——
+ * 因为生效的是这台设备的覆盖。所以「本机覆盖 / 全局」这半句话是需求的一部分。
+ */
+describe('生效阈值与来源', () => {
+  const memoryItem = () => document.querySelector('[data-testid="capacity-alert-threshold-source"]');
+
+  it('本机覆盖：显示「内存 95%（本机覆盖）」', async () => {
+    await mount({
+      capacityAlerts: [{
+        ...mem(96, 'critical'),
+        threshold: 95,
+        memoryThreshold: 95,
+        diskThreshold: 80,
+        thresholdSource: 'device',
+        deviceKey: 'local',
+      }],
+    });
+    expect(memoryItem()?.textContent).toContain('内存 95%');
+    expect(memoryItem()?.textContent).toContain('本机覆盖');
+  });
+
+  it('全局：显示「内存 90%（全局）」', async () => {
+    await mount({
+      capacityAlerts: [{
+        ...mem(96, 'critical'),
+        threshold: 90,
+        memoryThreshold: 90,
+        diskThreshold: 80,
+        thresholdSource: 'global',
+        deviceKey: 'local',
+      }],
+    });
+    expect(memoryItem()?.textContent).toContain('内存 90%');
+    expect(memoryItem()?.textContent).toContain('全局');
+    expect(memoryItem()?.textContent).not.toContain('覆盖');
+  });
+
+  it('远程设备覆盖：按 kind 取 diskThreshold，来源标成远程', async () => {
+    await mount({
+      capacityAlerts: [{
+        ...disk('/data', 86),
+        threshold: 85,
+        memoryThreshold: 90,
+        diskThreshold: 85,
+        thresholdSource: 'device',
+        deviceKey: 'remote:srv-1',
+      }],
+    });
+    expect(memoryItem()?.textContent).toContain('磁盘 85%');
+    expect(memoryItem()?.textContent).toContain('远程设备覆盖');
+  });
+
+  it('老服务端不带来源字段 → 退回 threshold，并标「全局」（不猜是覆盖）', async () => {
+    await mount({ capacityAlerts: [mem(96, 'critical')] });
+    expect(memoryItem()?.textContent).toContain('内存 90%');
+    expect(memoryItem()?.textContent).toContain('全局');
+  });
+
+  it('一条内存 + 一条磁盘各自显示自己的生效阈值', async () => {
+    await mount({
+      capacityAlerts: [
+        { ...mem(96, 'critical'), memoryThreshold: 95, diskThreshold: 85, thresholdSource: 'device', deviceKey: 'local' },
+        { ...disk('/data', 86), memoryThreshold: 95, diskThreshold: 85, thresholdSource: 'device', deviceKey: 'local' },
+      ],
+    });
+    const items = Array.from(document.querySelectorAll('[data-testid="capacity-alert-threshold-source"]'))
+      .map((el) => el.textContent || '');
+    expect(items.some((t) => t.includes('内存 95%'))).toBe(true);
+    expect(items.some((t) => t.includes('磁盘 85%'))).toBe(true);
+  });
+});

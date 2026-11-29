@@ -103,6 +103,14 @@ export default function Logs() {
   const [localLoadingMore, setLocalLoadingMore] = useState(false);
   /** 服务端页数据是否已到末尾（到达末尾时按钮换成「已到末尾（共 N 条）」） */
   const [localEnd, setLocalEnd] = useState(false);
+  /**
+   * 当前列表是否**停在最早一页**（v1.7.5「跳到最早」）。
+   *
+   * 与 localEnd 分开：localEnd 说的是「往后没有更多了」，localEarliest 说的是
+   * 「现在看的就是最老的一页」。两者都会让「加载更多」不可用，但文案不同 ——
+   * 用户点完「跳到最早」看到的必须是「已到最早」，而不是含混的「已到末尾」。
+   */
+  const [localEarliest, setLocalEarliest] = useState(false);
   const [search, setSearch] = useState('');
   const [levelFilter, setLevelFilter] = useState<string>('');
   const [autoRefresh, setAutoRefresh] = useState(true);
@@ -220,24 +228,39 @@ export default function Logs() {
   };
 
   /**
-   * 拉取本机日志（P3-8 分页）。
+   * 拉取本机日志（P3-8 分页 + v1.7.5 跳到最早）。
    *
    * - `mode: 'reset'`（默认）：回到第一页（offset=0），成功后**整体替换**列表。
    *   防抖搜索 / 级别切换 / 刷新 / 首次挂载都走这条路。
    * - `mode: 'more'`：从 `pagedCountRef` 继续往后翻一页，成功后**追加**。
+   * - `mode: 'earliest'`：直接落到**最早一页**（offset = total - PAGE_SIZE），
+   *   成功后**整体替换**列表；与重置共用同一套代际机制，不是新写一条路径。
    *
-   * 并发语义（两条路径不能互相打断）：
-   *   - 重置会开启新代际（generationRef+1）；加载更多不推代际，只认自己出发时的代际，
-   *     并且同一代内只有最后一个加载更多有效（loadMoreSeqRef）。
-   *   - 所以：先发的加载更多回来时若已经被重置顶掉 → 丢弃；重置自己的响应则不会被
-   *     加载更多顶掉。谁先回来都不影响「最终列表 = 当前筛选的第 1..N 页」。
+   * 并发语义（三条路径不能互相打断）：
+   *   - 重置 / 跳到最早都会开启新代际（generationRef+1）；加载更多不推代际，只认自己
+   *     出发时的代际，并且同一代内只有最后一个加载更多有效（loadMoreSeqRef）。
+   *   - 所以：先发的加载更多回来时若已经被重置 / 跳转顶掉 → 丢弃；重置与跳转自己的
+   *     响应则不会被加载更多顶掉。谁先回来都不影响「最终列表 = 当前筛选的某一页」。
    */
-  const fetchLocalLogs = async (mode: 'reset' | 'more' = 'reset') => {
+  const fetchLocalLogs = async (mode: 'reset' | 'more' | 'earliest' = 'reset') => {
     const append = mode === 'more';
+    const jump = mode === 'earliest';
     // 连点兜底：按钮已经 disabled，这里再挡一层（state 可能是旧值）
     if (append && loadingMoreRef.current) return;
 
-    const offset = append ? pagedCountRef.current : 0;
+    // 「跳到最早」的 offset = 总条数 - 每页条数（最后一页的起点）。
+    // total 只认接口响应的 total；接口不返回（0）时退化成「当前已加载条数」估算 ——
+    // 这样至少能回到已加载范围的最早一页，而不是又发一次 offset=0（原地不动）。
+    const estimateTotal = localTotal > 0
+      ? localTotal
+      : Math.max(localLogs.length, pagedCountRef.current);
+    const offset = append
+      ? pagedCountRef.current
+      : jump
+        ? Math.max(0, estimateTotal - PAGE_SIZE)
+        : 0;
+    // 跳转与重置一样推进代际：还在飞的加载更多 / 上一次防抖搜索响应回来时对不上代际，
+    // 直接丢弃（不新造机制，沿用 generation + seq 双校验）。
     const generation = append ? generationRef.current : ++generationRef.current;
     const seq = append ? ++loadMoreSeqRef.current : 0;
     /** 这次响应回来时还作数吗？ */
@@ -250,9 +273,10 @@ export default function Logs() {
     } else {
       setLocalLoading(true);
       setLocalFiltering(true);
-      // 重置：先把「到底」标记清掉，让按钮回到可点状态（数据等响应回来再整体替换，
-      // 不在请求开始时清空列表 —— 否则每次改关键字都会闪白）
+      // 重置 / 跳转：先把「到底」「到最早」标记清掉，让按钮回到可点状态
+      // （数据等响应回来再整体替换，不在请求开始时清空列表 —— 否则每次改关键字都会闪白）
       setLocalEnd(false);
+      setLocalEarliest(false);
     }
 
     try {
@@ -277,14 +301,17 @@ export default function Logs() {
           return [...prev, ...rows.filter(log => !seen.has(log.id))];
         });
       } else {
-        pagedCountRef.current = rows.length;
+        // 整体替换：重置落在第 1 页；跳到最早直接落在最后一页（游标 = 该页末尾）
+        pagedCountRef.current = offset + rows.length;
         setLocalLogs(rows);
+        setLocalEarliest(jump);
       }
 
-      // 到底判定：这批是空的 / 不足一页 / 已经覆盖 total。
+      // 到底判定：这批是空的 / 不足一页 / 已经覆盖 total / 本来就在最早一页。
       // 注意不能用「已渲染行数 >= total」：实时行会让总数和渲染行数各自漂移。
       setLocalEnd(
-        rows.length === 0
+        jump
+        || rows.length === 0
         || rows.length < PAGE_SIZE
         || (total > 0 && offset + rows.length >= total),
       );
@@ -305,7 +332,24 @@ export default function Logs() {
   const handleLoadMore = () => {
     if (isRemote) return;
     if (localLoadingMore || localLoading) return;
+    // 已经在最早一页：往前没有更多了（按钮本身不渲染，这里再挡一层）
+    if (localEarliest) return;
     fetchLocalLogs('more');
+  };
+
+  /**
+   * 「跳到最早」：一次性把列表整体替换成**最早的一页**（v1.7.5）。
+   *
+   * 走与重置相同的代际：还在飞的加载更多与上一次搜索响应都会因代际对不上而作废，
+   * 保证最终列表来自这次跳转、而不是被迟到的旧响应污染。
+   */
+  const handleJumpEarliest = () => {
+    if (isRemote) return;
+    if (localEarliest || localLoading) return;
+    // 作废「还没触发」的防抖请求：否则它 300ms 后会把列表重置回 offset=0，
+    // 用户看到的就是「点了跳到最早却回到了最新」。
+    clearSearchTimer();
+    fetchLocalLogs('earliest');
   };
 
   const clearLocalLogs = async () => {
@@ -320,6 +364,7 @@ export default function Logs() {
         setLiveLogs([]);
         setLocalTotal(0);
         setLocalEnd(false);
+        setLocalEarliest(false);
       } catch (err) {
         console.error('Failed to clear local logs:', err);
       }
@@ -375,6 +420,18 @@ export default function Logs() {
   const loading: boolean = isRemote ? remoteLoading : localLoading;
   /** 已从服务端分页拿到的行数（实时行不算，见 pagedCountRef） */
   const loadedPages = localLogs.length;
+  /**
+   * 是否已经看到最早一页：
+   *   - 显式点过「跳到最早」并成功（localEarliest）；
+   *   - 或服务端总数本来就不足一页 —— 此时第一页**就是**最早一页，再跳没有意义
+   *     （文案仍留在「已到末尾」，只有真的跳过才说「已到最早」）。
+   */
+  const atEarliest = localEarliest || (localTotal > 0 && localTotal <= PAGE_SIZE);
+  /**
+   * 「跳到最早」可点条件：还没到最早，且当前没有列表级请求在飞。
+   * 注意**不**把 localLoadingMore 算进来：加载更多在飞时用户依然可以跳（代际会作废它）。
+   */
+  const canJumpEarliest = !atEarliest && !localLoading;
 
   // ── 远程文件浏览器 ──
   const renderFileBrowser = () => {
@@ -601,14 +658,21 @@ export default function Logs() {
         </div>
       </div>
 
-      {/* 分页（本机）—— P3-8：
+      {/* 分页（本机）—— P3-8 / v1.7.5：
           没到底 → 「加载更多」（加载中 disabled + 「加载中…」）；
-          到底   → 「已到末尾（共 N 条）」，不再给一个点了没反应的按钮 */}
+          到底   → 「已到末尾（共 N 条）」，不再给一个点了没反应的按钮；
+          点过「跳到最早」→ 「已到最早（共 N 条）」，「加载更多」同样不可用。
+          旁边常驻「跳到最早」：到最早后置灰（不是消失，键盘用户仍能看到它的状态）。 */}
       {!isRemote && logs.length > 0 && (
-        <div className="text-center" data-testid="logs-pagination">
-          {localEnd ? (
+        <div className="flex flex-wrap items-center justify-center gap-3" data-testid="logs-pagination">
+          {localEarliest ? (
             <p className="py-2 text-sm text-dark-500" data-testid="logs-end">
-              已到末尾（共 {total} 条）
+              {/* 接口没返回 total 时不要谎报「共 0 条」 */}
+              已到最早{total > 0 ? `（共 ${total} 条）` : ''}
+            </p>
+          ) : localEnd ? (
+            <p className="py-2 text-sm text-dark-500" data-testid="logs-end">
+              已到末尾{total > 0 ? `（共 ${total} 条）` : ''}
             </p>
           ) : (
             <button
@@ -620,6 +684,18 @@ export default function Logs() {
               {localLoadingMore ? '加载中…' : '加载更多'}
             </button>
           )}
+
+          <button
+            onClick={handleJumpEarliest}
+            disabled={!canJumpEarliest}
+            aria-label="跳到最早的一页日志"
+            title="跳到最早的一页日志"
+            data-testid="logs-jump-earliest"
+            data-disabled={canJumpEarliest ? 'false' : 'true'}
+            className="px-6 py-2 rounded-lg bg-dark-800 text-dark-300 hover:bg-dark-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            跳到最早
+          </button>
         </div>
       )}
 

@@ -185,6 +185,26 @@ export const SETTINGS_SCHEMA = {
   capacityAlertMemoryPercent: { type: 'number', label: '内存告警阈值（%）', min: 1, max: 100 },
   capacityAlertDiskPercent: { type: 'number', label: '磁盘告警阈值（%）', min: 1, max: 100 },
   capacityAlertSnoozeMinutes: { type: 'number', integer: true, label: '告警静默分钟数', min: 0, max: 10080 },
+  /**
+   * 按设备覆盖阈值：`{ "local": { "memoryPercent": 95 }, "remote:<serverId>": { "diskPercent": 85 } }`
+   *
+   * 键是**设备标识**，口径必须与前端 `client/src/utils/monitorSnapshot.ts` 的
+   * `monitorDeviceKey()` 一致（`'local'` / `'remote:<id>'`），否则设置里存的键和采样时
+   * 查的键对不上，覆盖会静默失效。
+   *
+   * 值是对象、字段全可选（缺省 = 用全局值）。这里用 `valueFields` 而不是普通 `fields`：
+   * 普通 `fields` 是"固定字段名"，而这一层的字段名是设备标识（数量会变），只有**子键**
+   * 是固定的。未知子键必须 400 —— 把 `memoryPercent` 写成 `memory` 时，静默忽略等于
+   * 让用户以为覆盖生效了，而告警行为一点没变。
+   */
+  capacityAlertOverrides: {
+    type: 'object',
+    label: '按设备容量告警阈值覆盖',
+    valueFields: {
+      memoryPercent: { type: 'number', integer: true, label: '内存告警阈值（%）', min: 1, max: 100 },
+      diskPercent: { type: 'number', integer: true, label: '磁盘告警阈值（%）', min: 1, max: 100 },
+    },
+  },
 
   /* ── 运维助手上下文 ────────────────────────────────────── */
   // 只做类型校验，**范围交给 clampContextConfig**：那里越界是「夹紧 + warnings」而不是报错，
@@ -274,6 +294,50 @@ function checkRange(n, rule) {
   return null;
 }
 
+/**
+ * 校验「键是任意标识、值形状固定」的对象（目前只有 `capacityAlertOverrides`）。
+ *
+ * 为什么单独写而不是复用 `fields`：`fields` 校验的是**固定字段名**是否存在，
+ * 而这里的键是设备标识（`local` / `remote:<id>`，数量随用户连接多少台机器变化），
+ * 需要校验的是**每个值**里的子键集合。混用会让「未知设备」被当成未知字段拒掉。
+ *
+ * 两条硬约束：
+ *   · 子键必须是 schema 里列出的（`memoryPercent` / `diskPercent`），否则报 UNKNOWN_SETTING_KEY
+ *     —— 写错字段名却 200，等于让用户以为覆盖生效了；
+ *   · 值是空对象（或所有字段都非法）时不保留这个键：`{"local":{}}` 没有任何语义，
+ *     留着只会让设置文件越长越乱。
+ */
+function validateValueKeyedObject(value, rule) {
+  const out = {};
+  for (const deviceKey of Object.keys(value)) {
+    const key = deviceKey.trim();
+    if (key === '') return bad(`${rule.label} 的设备标识不能为空字符串`);
+    const row = value[deviceKey];
+    if (row === undefined || row === null) continue;
+    if (!isPlainObject(row)) {
+      return bad(`${rule.label}["${key}"] 必须是对象（收到 ${typeOf(row)}）`);
+    }
+    const next = {};
+    for (const field of Object.keys(row)) {
+      const fieldRule = rule.valueFields[field];
+      if (!fieldRule) {
+        return {
+          ok: false,
+          code: SETTINGS_ERROR_CODES.UNKNOWN_KEY,
+          message: `不支持的设置项: ${rule.label}.${key}.${field}（只允许 ${Object.keys(rule.valueFields).join(' / ')}）`,
+          key: `${key}.${field}`,
+        };
+      }
+      if (row[field] === undefined) continue;
+      const res = VALIDATORS[fieldRule.type](row[field], { ...fieldRule, label: `${rule.label}.${key}.${field}` });
+      if (!res.ok) return { ...res, key: `${key}.${field}` };
+      next[field] = res.value;
+    }
+    if (Object.keys(next).length > 0) out[key] = next;
+  }
+  return ok(out);
+}
+
 const VALIDATORS = {
   string(value, rule) {
     if (typeof value !== 'string') return bad(`${rule.label} 必须是字符串（收到 ${typeOf(value)}）`);
@@ -360,6 +424,9 @@ const VALIDATORS = {
 
   object(value, rule) {
     if (!isPlainObject(value)) return bad(`${rule.label} 必须是对象（收到 ${typeOf(value)}）`);
+    // 动态键对象（`capacityAlertOverrides`）：键是设备标识、**值**的形状才是固定的。
+    // 未知子键返回 UNKNOWN_SETTING_KEY（400），与顶层未知键同一个错误码语义。
+    if (rule.valueFields) return validateValueKeyedObject(value, rule);
     for (const [field, fieldRule] of Object.entries(rule.fields || {})) {
       if (!Object.hasOwn(value, field) || value[field] === undefined) continue;
       const res = VALIDATORS[fieldRule.type](value[field], fieldRule);

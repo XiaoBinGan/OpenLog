@@ -49,11 +49,26 @@ export interface CapacityAlert {
   kind: 'memory' | 'disk';
   name: string;
   percent: number;
+  /** 本条告警**实际生效**的阈值（= 下面按 kind 取到的 memoryThreshold / diskThreshold） */
   threshold: number;
   level: 'critical' | 'warning';
   title: string;
   detail: string;
+  /**
+   * 实际生效的两个阈值与来源（按设备覆盖时由服务端补上，见 server/capacity-alerts.js
+   * 的 withDeviceCapacityThresholds）。
+   *
+   * 全部可选：老服务端 / 演示数据不带这几个字段，弹窗要能退回只用 `threshold` 显示。
+   */
+  memoryThreshold?: number;
+  diskThreshold?: number;
+  thresholdSource?: ThresholdSource;
+  /** 采样所用的设备标识（`'local'` / `'remote:<id>'`） */
+  deviceKey?: string;
 }
+
+/** 阈值来自哪里：设备覆盖 / 全局值 */
+export type ThresholdSource = 'device' | 'global';
 
 export type AlertLevel = 'critical' | 'warning';
 
@@ -225,6 +240,34 @@ function normalizeSnoozeMinutes(minutes: unknown): number {
 
 function round1(n: number): number {
   return Math.round(n * 10) / 10;
+}
+
+/**
+ * 一条告警「生效阈值 + 来源」的可读描述。
+ *
+ * 为什么要单独一个函数：弹窗里既要显示数字（95%），也要说清这个数字从哪来
+ * （本机覆盖 / 全局）。来源只能由服务端告知（客户端无法从 95 反推它是覆盖还是全局值，
+ * 因为全局值也可能正好被设成 95），所以缺字段时**按全局显示**，不猜。
+ *
+ * 例：`内存 95%（本机覆盖）` / `磁盘 90%（全局）` / `内存 95%（远程设备覆盖）`
+ */
+export function effectiveThresholdFor(alert: Partial<CapacityAlert> | null | undefined): {
+  /** 生效阈值（该告警对应 kind 的那一项） */
+  percent: number;
+  source: ThresholdSource;
+  sourceLabel: string;
+  /** 完整可读描述，例如 `内存 95%（本机覆盖）` */
+  label: string;
+} {
+  const kind = alert?.kind === 'memory' ? 'memory' : 'disk';
+  const explicit = kind === 'memory' ? alert?.memoryThreshold : alert?.diskThreshold;
+  // 优先用服务端给的分项阈值；没有就用本条告警的 threshold（老数据 / 演示数据）
+  const percent = finite(explicit) ?? finite(alert?.threshold) ?? 0;
+  const source: ThresholdSource = alert?.thresholdSource === 'device' ? 'device' : 'global';
+  const remote = typeof alert?.deviceKey === 'string' && alert.deviceKey.startsWith('remote:');
+  const sourceLabel = source === 'device' ? (remote ? '远程设备覆盖' : '本机覆盖') : '全局';
+  const kindLabel = kind === 'memory' ? '内存' : '磁盘';
+  return { percent: round1(percent), source, sourceLabel, label: `${kindLabel} ${round1(percent)}%（${sourceLabel}）` };
 }
 
 /** kind → 指纹前缀：内存 `mem`，磁盘 `disk` */

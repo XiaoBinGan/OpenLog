@@ -11,6 +11,10 @@
  */
 import express from 'express';
 import { errorMessage } from '../errors.js';
+import {
+  evaluateCapacityAlerts,
+  resolveCapacityThresholds,
+} from '../capacity-alerts.js';
 import * as remote from '../remote.js';
 import { mapLimit } from '../concurrency.js';
 import { getRemoteMfu } from '../gpu-mfu.js';
@@ -800,6 +804,52 @@ router.post('/api/remote/servers/:id/file/upload/cancel', async (req, res) => {
 });
 
 // Get remote system stats
+/**
+ * 给远程 stats 补 `capacityAlerts`（与 `/api/monitor/stats` 同形状）。
+ *
+ * 输入口径：
+ *   · 内存百分比：远程 stats 的 memory 可能是数字/字符串/对象（历史上三种都出现过），
+ *     能算就算，算不出就跳过内存那一条；
+ *   · 磁盘：把 disk 数组里每块盘的 usePercent 交给判定（判定内部自行取最满的那块）。
+ * 阈值来源：`capacityAlertOverrides['remote:<id>']` → 全局，与弹窗显示的来源一致。
+ */
+function withDeviceCapacityAlerts(stats, serverId) {
+  if (!stats || typeof stats !== 'object' || stats.offline) return stats;
+  const settings = typeof ensureSettings === 'function' ? ensureSettings() : {};
+  const deviceKey = `remote:${serverId}`;
+  const thresholds = resolveCapacityThresholds(settings, deviceKey);
+
+  const memRaw = stats.memory;
+  const memPct = typeof memRaw === 'number'
+    ? memRaw
+    : typeof memRaw === 'string'
+      ? Number.parseFloat(memRaw)
+      : Number.isFinite(Number(memRaw?.percent))
+        ? Number(memRaw.percent)
+        : Number.isFinite(Number(memRaw?.used)) && Number.isFinite(Number(memRaw?.total)) && Number(memRaw.total) > 0
+          ? (Number(memRaw.used) / Number(memRaw.total)) * 100
+          : null;
+
+  const disks = Array.isArray(stats.disk)
+    ? stats.disk
+        .map((d) => {
+          if (!d || typeof d !== 'object') return null;
+          const pct = Number.isFinite(Number(d.usePercent)) ? Number(d.usePercent) : null;
+          if (pct === null) return null;
+          return { name: d.name || d.mount || 'disk', usePercent: pct };
+        })
+        .filter(Boolean)
+    : [];
+
+  const alerts = evaluateCapacityAlerts(
+    { memoryPercent: memPct, disks },
+    undefined,
+    { deviceKey, overrides: settings.capacityAlertOverrides },
+  );
+
+  return { ...stats, capacityAlerts: alerts, capacityThresholds: thresholds };
+}
+
 router.get('/api/remote/servers/:id/stats', async (req, res) => {
   // 演示模式：不读采集器缓存、不 SSH
   if (isDemoMode()) return res.json(demoJson(demoValue('demoRemoteStats', req.params.id) || {}));
@@ -810,7 +860,16 @@ router.get('/api/remote/servers/:id/stats', async (req, res) => {
       if (cached?.stats) return res.json(cached.stats);
     }
     const stats = await remote.getRemoteSystemStats(req.params.id);
-    res.json(stats);
+    // 远程设备的容量告警：以前只有本机路径（routes/monitor.js 注入的采集）会产生
+    // capacityAlerts，于是 capacityAlertOverrides 里的 `remote:<id>` 只是「存得住、
+    // 校验得住、UI 可编辑」，永远不会真的判定。这里在返回前补上同一套判定。
+    try {
+      res.json(withDeviceCapacityAlerts(stats, req.params.id));
+    } catch (err) {
+      // 判定失败不能挡住 stats（监控页面首要需求是看到数字）
+      console.warn(`[Capacity] 远程容量告警判定失败（${req.params.id}）：${errorMessage(err)}`);
+      res.json(stats);
+    }
   } catch (err) {
     // 未连接不算错误，前端静默处理
     if (err.message === '服务器未连接') {

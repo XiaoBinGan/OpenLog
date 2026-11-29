@@ -243,6 +243,7 @@ export default function Settings() {
         capacityAlertMemoryPercent={settings.capacityAlertMemoryPercent}
         capacityAlertDiskPercent={settings.capacityAlertDiskPercent}
         capacityAlertSnoozeMinutes={settings.capacityAlertSnoozeMinutes}
+        capacityAlertOverrides={settings.capacityAlertOverrides}
         onPatch={patchSettings}
       />
 

@@ -197,6 +197,15 @@ export interface DockerSource {
   logPaths?: string[];
 }
 
+/** 单台设备的阈值覆盖。字段缺省 = 该字段用全局值（1–100 的整数） */
+export interface CapacityAlertOverride {
+  memoryPercent?: number;
+  diskPercent?: number;
+}
+
+/** 设备标识（`'local'` / `'remote:<serverId>'`）→ 覆盖值 */
+export type CapacityAlertOverrides = Record<string, CapacityAlertOverride>;
+
 export interface Settings {
   openaiApiKey: string;
   openaiBaseUrl: string;
@@ -235,6 +244,13 @@ export interface Settings {
   capacityAlertDiskPercent?: number;
   /** 点「我知道了」后的静默分钟数（默认 60） */
   capacityAlertSnoozeMinutes?: number;
+  /**
+   * 按设备覆盖的容量告警阈值：`{ "local": { "memoryPercent": 95 }, "remote:<serverId>": { "diskPercent": 85 } }`。
+   *
+   * 键是设备标识，与 `utils/monitorSnapshot.ts` 的 `monitorDeviceKey()` 同口径；
+   * 值里的字段全可选，缺省 = 用全局值（`capacityAlertMemoryPercent` / `capacityAlertDiskPercent`）。
+   */
+  capacityAlertOverrides?: CapacityAlertOverrides;
   /** 运维助手上下文配置（模型窗口 / 预算 / 压缩阈值 / 轮数 / 时长） */
   assistantContext?: {
     windowTokens?: number;
