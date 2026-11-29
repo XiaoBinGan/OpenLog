@@ -26,6 +26,46 @@ const NO_CACHE_HEADERS = (res) => {
   res.setHeader('Expires', '0');
 };
 
+/* ────────────────────────── 5xx 错误契约 ────────────────────────── */
+
+/**
+ * 与 v1.7.2 全局错误中间件同一套形状：`{ error, code, detail? }`。
+ *
+ *   · error  —— 中文业务描述（前端直接 toast），不含技术细节
+ *   · code   —— 稳定机器码（MONITOR_*）
+ *   · detail —— errorMessage(err) 摘要，单行、≤200 字，**不含 stack**
+ *
+ * 状态码与成功响应形状都不变；这里只补"路由内自捕获"的 5xx。
+ */
+const ERROR_DETAIL_MAX = 200;
+
+/**
+ * detail 摘要：`errorMessage(err)` → 单行、≤200 字、**不含 stack**。
+ * 与 logs.js / k8s-alerts.js 的同名实现同一口径。
+ */
+function summarizeErrorDetail(err) {
+  const text = String(errorMessage(err) ?? '')
+    .split('\n')
+    .filter((line) => !/^\s+at\s/.test(line) && !line.includes('node:internal'))
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return undefined;
+  return text.length > ERROR_DETAIL_MAX ? `${text.slice(0, ERROR_DETAIL_MAX - 1)}…` : text;
+}
+
+/**
+ * 5xx 响应体：`{ error, code, detail? }`。状态码由调用方决定。
+ * @param {unknown} err  原始异常
+ * @param {string} code  稳定标识（`MONITOR_*`）
+ * @param {string} error 中文业务描述（前端直接展示）
+ */
+function serverErrorBody(err, code, error) {
+  const body = { error, code };
+  const detail = summarizeErrorDetail(err);
+  if (detail) body.detail = detail;
+  return body;
+}
 
 /** 本机 nvidia-smi。不在 PATH 或无 GPU 时返回 []。 */
 function readLocalGpus() {
@@ -277,7 +317,7 @@ export default function createMonitorRouter({ monitorHistory, ensureSettings, st
     } catch (err) {
       // 失败没有可用的缓存值，标 miss 让压测/联调能看出这不是命中
       res.setHeader('X-Cache', 'miss');
-      res.status(500).json({ error: errorMessage(err) });
+      res.status(500).json(serverErrorBody(err, 'MONITOR_STATS_FAILED', '采集系统指标失败'));
     }
   });
 

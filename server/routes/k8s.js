@@ -98,13 +98,65 @@ function badRequest(message) {
   return err;
 }
 
+// ─── 5xx 错误契约（P2-6 在本路由的落地）──────────────────────────────
+/** `detail` 摘要上限（单行、≤200 字、不含 stack） */
+const ERROR_DETAIL_MAX = 200;
+
+/** errorMessage(err) → 单行摘要（去掉堆栈行、截断到 ERROR_DETAIL_MAX） */
+export function summarizeErrorDetail(err) {
+  const text = String(errorMessage(err) ?? '')
+    .split('\n')
+    .filter((line) => !/^\s+at\s/.test(line) && !line.includes('node:internal'))
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return undefined;
+  return text.length > ERROR_DETAIL_MAX ? `${text.slice(0, ERROR_DETAIL_MAX - 1)}…` : text;
+}
+
+/** 5xx 状态码 → 稳定错误码（`K8S_*`）；个别端点可用 sendError 的第 4 个参数覆盖 */
+const K8S_5XX_CODE = Object.freeze({
+  500: 'K8S_INTERNAL_ERROR',
+  502: 'K8S_UPSTREAM_UNAVAILABLE',
+  503: 'K8S_SERVICE_UNAVAILABLE',
+  504: 'K8S_TIMEOUT',
+});
+
+/**
+ * 5xx 的 `error` 必须能让前端直接 toast（中文）。
+ * 上游/传输层抛的英文报错补一句中文前缀，原文仍然完整保留在 `detail` 里 ——
+ * 既满足契约，又不丢「ECONNREFUSED / i/o timeout」这类真正有用的诊断信息。
+ */
+function chineseError(text, fallback) {
+  const value = String(text ?? '').trim();
+  if (!value) return fallback;
+  return /[\u4e00-\u9fa5]/.test(value) ? value : `${fallback}：${value}`;
+}
+
 /**
  * 统一错误出口。`err.statusCode` 优先（validate 出来的 400），否则用调用方给的兜底状态。
  * 502 是这里的默认值：除了「入参不合法」和「id 不存在」，剩下的失败基本都是
  * 「连不上 / 证书不对 / 权限不足」这类上游不可达，client.js 抛什么原文就透出什么。
+ *
+ * 5xx 走契约形状 `{ error, code, detail? }`；4xx 保持原来的 `{ error }`（前端已在用）。
+ *
+ * @param {import('express').Response} res
+ * @param {unknown} err
+ * @param {number} [fallbackStatus]
+ * @param {string} [code] 覆盖默认的 `K8S_*` 错误码
  */
-function sendError(res, err, fallbackStatus = 502) {
+function sendError(res, err, fallbackStatus = 502, code) {
   const status = Number(err?.statusCode) || fallbackStatus;
+  if (status >= 500) {
+    const stable = /^K8S_[A-Z0-9_]+$/.test(String(code ?? ''))
+      ? code
+      : (K8S_5XX_CODE[status] || 'K8S_REQUEST_FAILED');
+    const body = { error: chineseError(errorMessage(err), 'Kubernetes 请求失败'), code: stable };
+    const detail = summarizeErrorDetail(err);
+    if (detail) body.detail = detail;
+    res.status(status).json(body);
+    return;
+  }
   res.status(status).json({ error: errorMessage(err) });
 }
 
@@ -593,7 +645,8 @@ export default function createK8sRouter({ ensureSettings, saveSettings } = {}) {
     try {
       record = k8sStore.getClusterRecord(ensureSettings(), clusterId);
     } catch (err) {
-      res.status(500).json({ error: errorMessage(err) });
+      // 读集群配置（store）失败：这是本进程/配置的问题，给 500 + 稳定码
+      sendError(res, err, 500, 'K8S_CLUSTER_CONFIG_FAILED');
       return;
     }
     if (!record) {

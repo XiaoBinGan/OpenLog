@@ -5,6 +5,65 @@
 
 ---
 
+## v1.7.3 — 2026-11-29
+
+v1.7.2 结余的 5 条全部处理完（82 处 5xx 契约 + 3 条深度项），**6 个并行代理**按文件所有权切分。
+
+### 错误契约：82 处 5xx 从「底层英文 + 无 code」收敛到统一形状
+
+路由内自捕获的 5xx 绕过了全局中间件，直接把 `err.message`（甚至英文原文）回前端且没有 `code`。现在全部收敛为
+`{ error: '<中文业务描述>', code: '<PREFIX>_<WHAT>', detail?: string }`：
+
+| 文件 | 处数 | 前缀 |
+|---|---|---|
+| `routes/remote.js` / `gpu.js` | 32 | `REMOTE_*` / `GPU_*` |
+| `routes/infra.js` / `monitor.js` | 19 | `INFRA_*` / `MONITOR_*` |
+| `routes/docker.js` / `skills.js` | 20 | `DOCKER_*` / `SKILLS_*` |
+| `routes/logs.js` / `chat.js` / `assistant-memory.js` | 9 | `LOGS_*` / `CHAT_*` / `MEMORY_*` |
+| `routes/k8s*.js` | 5 处 sendError + 中间件 | `K8S_*` |
+| `server/index.js` | 1 | `SERVER_DB_NOT_READY` |
+
+约定：状态码不变；`detail` 只放 `errorMessage(err)` 摘要（压单行、≤200 字、**不含 stack**）；`error` 只放中文业务描述；
+既有业务 code（`CAPACITY_INSUFFICIENT` / `NOT_MANAGED` / `SNAPSHOT_OUT_OF_RANGE` / `GATE_FAILED` 等）**一个没改**；
+4xx 参数校验保持原 `{ error, errors[] }` 形状；`k8s-ops` 的路由级中间件补 `INVALID_JSON` / `PAYLOAD_TOO_LARGE`。
+
+### streamLevels 设置化（入流与弹窗彻底分离）
+
+- 新键 `containerLogStreamLevels`（默认 `['ERROR','FATAL','WARN']`），与「弹窗级别」`containerLogWatchLevels`（默认 `['ERROR','FATAL']`）互不引用。
+- 关键坑：`ContainerLogWatcher` 对空 `streamLevels` 的兜底是**回落到 toast 等级** —— 归一化后返回 `[]` 会让入流级别被弹窗级别污染。
+  `resolveContainerLogStreamLevels` 显式保证「永不为空」，watcher 的空兜底走不到。
+- 写侧 400（schema 校验器复用 `levelArray`）、读侧同时归一化（settings.json 被手改脏也不炸）。
+- 前端补齐：`types.ts` 加两个键、`Settings.tsx` 的 PUT 白名单加两键（**不加则界面改了也不下发**）、
+  `ContainerMonitorSection.tsx` 抽出可复用的 `LevelPicker`，巡检/弹窗/入流三处共用同一套渲染。
+
+### `generate-sample` 的写放大
+
+`count=1000` 原来逐条 `saveLog`（每次 unshift 搬 1 万元素 ≈ 1e7 次移动）+ 1000 次同步广播。改为：
+一次算完 → `bulkPrependLogs()`（reverse+concat+slice，1 次 O(n) 写）→ `broadcastLogShards()`（每片 50，首片同步、其余 `setImmediate` 让出）。
+`saveLog` **0 次**、广播仍 1000 条（单条 `{type:'log'}` 格式不变，前端无需改）。
+
+### 远程 CPU 口径同源
+
+远程也走 `utils/monitorSnapshot` 共享快照：顶栏发布、Dashboard 消费，**远程 `/stats` 请求数 2 → 1**。
+设备切换判据统一为 `deviceKey === 当前设备 && sampledAt > 0`，否则三张卡显示「—」（不再是 `0.0%` 或上一台设备的数字）。
+`payload` 类型收敛为 `unknown`（原 `as unknown as MonitorStatsResponse` 强转，等于把类型风险推到运行时）。
+
+### 其他修复
+
+- `InfraPanel` / `DiffPreview` 去掉前端重复前缀：服务端 error 现在自带「执行失败」「回滚失败」，前端再拼会显示成「执行失败：执行失败」。
+- `containerLogWatchLevels` 补进 `defaultSettings`；`saveLog` 接 `normalizeStoredLevels`（存量脏级别自愈）。
+
+### 已知取舍（显式记录）
+
+- **`generate-sample` 不再经 `saveLog`**：合成日志不进 `log_persistence` 库、也不触发 ERROR 自动分析队列。演示接口语义上更合适（合成数据不该污染真实分析），但如果有人用它验证持久化链路，会看不到效果。
+- `docker` 的 `POST /:source/:container/start|stop` 专用路由被前面的通用 `:op` 路由先匹配（**既有路由顺序问题**，非本次引入），所以这些操作返回 `DOCKER_OPERATION_FAILED` 而不是细分的 `DOCKER_START_FAILED`。
+- k8s 相关 5xx 的 `error` 保留了上游英文原文（既有测试断言 `error` 含 `ECONNREFUSED` / `i/o timeout`），只在无中文时补中文前缀；4xx 未加 `code`。
+
+### 验证
+
+- 全量 **4600 通过 + 1 跳过**（208 文件）；server/client lint 0/0；build ✅
+- 新增用例 **116 条**（remote+gpu 36 / infra 16 / docker+skills 22 / logs+chat+k8s 17 / streamLevels 13 / generate-sample 扩展 9 / 远程同源 4，另有 3 条既有断言按新契约调整）
+
 ## v1.7.2 — 2026-11-29
 
 v1.7.1 结余的 7 条（P2-3 / P2-4 / P2-6 / P3-1 / P3-4 / P3-5 / P3-8）全部修完。**4 个并行代理**按文件所有权切分，零冲突合并。

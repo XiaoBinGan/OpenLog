@@ -22,6 +22,10 @@ interface QuickStats {
 /**
  * /api/remote/servers/:id/stats（远程）—— 历史上输出过两种格式，
  * 所以每个字段都可能是对象或字符串。
+ *
+ * P3-5 后半：远程也走共享快照。以前顶栏打一次、Dashboard 远程分支再打一次，
+ * 于是「远程设备」同屏同样是两个数。现在远程解析后同样 publishMonitorSnapshot，
+ * `deviceKey` 用 `remote:<id>`；Dashboard 只消费，不再自己请求远程 stats。
  */
 interface RemoteStatsResponse {
   offline?: boolean;
@@ -60,10 +64,13 @@ export default function GlobalStatusBar({ demo = false }: { demo?: boolean }) {
   const deviceKey = monitorDeviceKey(isRemote, selectedDevice.id);
   const monitorSnapshot = useMonitorSnapshot();
   // 快照还是别的设备的（刚切设备 / 首次还没采到）→ 当作「无数据」，
-  // 宁可显示 0.0% 也不显示上一台机器的数字
-  const stats: QuickStats = monitorSnapshot.deviceKey === deviceKey
+  // 宁可显示「—」也不显示上一台机器的数字（与 Dashboard 卡片同一判据）
+  const hasLiveStats = monitorSnapshot.deviceKey === deviceKey && monitorSnapshot.sampledAt > 0;
+  const stats: QuickStats = hasLiveStats
     ? { cpu: monitorSnapshot.cpu, memory: monitorSnapshot.memory, disk: monitorSnapshot.disk }
     : EMPTY_QUICK_STATS;
+  /** 没有属于当前设备的采样就显示「—」：0.0% 会让人误以为「一切正常」 */
+  const pctText = (val: number) => (hasLiveStats ? `${val.toFixed(1)}%` : '—');
 
   // 获取快速统计（页面隐藏时暂停，切回来立刻补一次）
   // P3-5：这里同时是「唯一采样点」—— 解析结果发布到共享快照，仪表盘读同一份。
@@ -103,7 +110,19 @@ export default function GlobalStatusBar({ demo = false }: { demo?: boolean }) {
           }
         }
 
-        publishMonitorSnapshot({ deviceKey, cpu, memory, disk, payload: null });
+        // P3-5（后半）：远程也发布到同一个共享快照 —— 本机与远程只有「解析规则」
+        // 不同（远程要兼容旧的字符串格式），「谁是唯一采样点」完全一致。
+        // payload 原样透传远程响应：Dashboard 需要分区明细 / 网络 / GPU，
+        // 而远程响应的形状（cpu 可能是 number|string|object）与 MonitorStatsResponse
+        // 并不等价，所以这里显式 cast 成 unknown 形态由消费方自行解析（见 Dashboard
+        // 的 parseRemoteStatsPayload），不为了迁就类型而改写共享 store 的导出签名。
+        publishMonitorSnapshot({
+          deviceKey,
+          cpu,
+          memory,
+          disk,
+          payload: data as unknown as MonitorStatsResponse,
+        });
       } else {
         // 轮询失败时静默跳过（保留原有的诊断日志），不抛到外层
         const data = await apiFetch<MonitorStatsResponse>('/api/monitor/stats').catch((err: unknown) => {
@@ -151,15 +170,15 @@ export default function GlobalStatusBar({ demo = false }: { demo?: boolean }) {
         <div
           className="flex items-center gap-1.5"
           data-testid="global-status-cpu"
-          data-sampled-at={monitorSnapshot.sampledAt || undefined}
-          title={monitorSnapshot.sampledAt
+          data-sampled-at={hasLiveStats ? monitorSnapshot.sampledAt : undefined}
+          title={hasLiveStats
             ? `采样于 ${new Date(monitorSnapshot.sampledAt).toLocaleTimeString('zh-CN')}`
             : '等待首次采样'}
         >
           <Cpu className={`w-4 h-4 ${stats.cpu > 80 ? 'text-red-400' : stats.cpu > 50 ? 'text-yellow-400' : 'text-accent-400'}`} />
           <span className="text-dark-400">CPU:</span>
           <span className={`font-mono font-semibold ${stats.cpu > 80 ? 'text-red-400' : stats.cpu > 50 ? 'text-yellow-400' : 'text-dark-200'}`}>
-            {stats.cpu.toFixed(1)}%
+            {pctText(stats.cpu)}
           </span>
         </div>
 
@@ -167,7 +186,7 @@ export default function GlobalStatusBar({ demo = false }: { demo?: boolean }) {
           <Activity className={`w-4 h-4 ${stats.memory > 80 ? 'text-red-400' : stats.memory > 50 ? 'text-yellow-400' : 'text-purple-400'}`} />
           <span className="text-dark-400">内存:</span>
           <span className={`font-mono font-semibold ${stats.memory > 80 ? 'text-red-400' : stats.memory > 50 ? 'text-yellow-400' : 'text-dark-200'}`}>
-            {stats.memory.toFixed(1)}%
+            {pctText(stats.memory)}
           </span>
         </div>
 
@@ -175,7 +194,7 @@ export default function GlobalStatusBar({ demo = false }: { demo?: boolean }) {
           <HardDrive className={`w-4 h-4 ${stats.disk > 90 ? 'text-red-400' : stats.disk > 70 ? 'text-yellow-400' : 'text-orange-400'}`} />
           <span className="text-dark-400">磁盘:</span>
           <span className={`font-mono font-semibold ${stats.disk > 90 ? 'text-red-400' : stats.disk > 70 ? 'text-yellow-400' : 'text-dark-200'}`}>
-            {stats.disk.toFixed(1)}%
+            {pctText(stats.disk)}
           </span>
         </div>
 

@@ -28,6 +28,63 @@ import { isDemoMode } from '../demo/mode.js';
 
 const PREFIX = '/api/infra';
 
+/* ────────────────────────── 5xx 错误契约 ────────────────────────── */
+
+/**
+ * v1.7.2 的全局错误中间件只兜「未捕获异常」；下面这些点位在路由内自己 catch，
+ * 所以必须自己产出同一套形状：`{ error, code, detail? }`。
+ *
+ *   · error  —— 中文业务描述，前端可直接展示，不含任何技术细节
+ *   · code   —— 稳定机器码（INFRA_*），调用方/测试按它分流，不去解析中文
+ *   · detail —— errorMessage(err) 摘要，单行、≤200 字，**不含 stack**
+ *
+ * 约束：状态码不变、成功响应形状不变。带业务 code 的 4xx 拒绝
+ * （CAPACITY_INSUFFICIENT / NAMESPACE_FORBIDDEN / AUTOSCALE_BUDGET_EXCEEDED /
+ * SNAPSHOT_OUT_OF_RANGE / ROLLBACK_TARGET_NOT_OLDER …）本来就有 code，不经过这里，
+ * 也不要改名。
+ */
+const ERROR_DETAIL_MAX = 200;
+
+/**
+ * detail 摘要：`errorMessage(err)` → 单行、≤200 字、**不含 stack**。
+ * 与 logs.js / k8s-alerts.js 的同名实现同一口径（stack 行只该待在服务端日志里）。
+ */
+function summarizeErrorDetail(err) {
+  const text = String(errorMessage(err) ?? '')
+    .split('\n')
+    .filter((line) => !/^\s+at\s/.test(line) && !line.includes('node:internal'))
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return undefined;
+  return text.length > ERROR_DETAIL_MAX ? `${text.slice(0, ERROR_DETAIL_MAX - 1)}…` : text;
+}
+
+/**
+ * 5xx 响应体：`{ error, code, detail? }`。状态码由调用方决定，这里只拼 body。
+ * @param {unknown} err  原始异常（没有异常时传 undefined）
+ * @param {string} code  稳定标识（`INFRA_*`）
+ * @param {string} error 中文业务描述（前端直接展示）
+ */
+function serverErrorBody(err, code, error) {
+  const body = { error, code };
+  const detail = summarizeErrorDetail(err);
+  if (detail) body.detail = detail;
+  return body;
+}
+
+/**
+ * connectCluster 的失败可能落在 4xx（kubeconfig 缺失/解析失败，400）也可能落在
+ * 5xx（创建客户端失败，502）。4xx 保持原样（业务文案就是给用户看的），
+ * 只有 5xx 补 code/detail —— 否则同一行代码产出的响应形状会随状态码漂移。
+ */
+function infraConnectErrorBody(err) {
+  const status = Number(err?.status) || 502;
+  return status >= 500
+    ? serverErrorBody(err, 'INFRA_CLUSTER_CONNECT_FAILED', '创建 Kubernetes 客户端失败')
+    : { error: errorMessage(err) };
+}
+
 /**
  * 网关注册的目标（写死，不从请求体取）。
  *
@@ -504,7 +561,7 @@ export function createInfraRouter({ ensureSettings, saveSettings, applyOptions =
     try {
       record = k8sStore.getClusterRecord(ensureSettings(), clusterId);
     } catch (err) {
-      res.status(500).json({ error: errorMessage(err) });
+      res.status(500).json(serverErrorBody(err, 'INFRA_CLUSTER_RECORD_FAILED', '读取 Kubernetes 集群记录失败'));
       return null;
     }
     if (!record) {
@@ -543,7 +600,7 @@ export function createInfraRouter({ ensureSettings, saveSettings, applyOptions =
       loadModule('model'), loadModule('render'), loadModule('guard'), loadModule('capacity'),
     ]);
     if (!model || !render || !guard) {
-      res.status(503).json({ error: 'AI Infra 能力层未就绪（缺少 model/render/guard 模块）' });
+      res.status(503).json(serverErrorBody(undefined, 'INFRA_MODULE_NOT_READY', 'AI Infra 能力层未就绪（缺少 model/render/guard 模块）'));
       return;
     }
 
@@ -566,7 +623,7 @@ export function createInfraRouter({ ensureSettings, saveSettings, applyOptions =
     try {
       ({ client } = connectCluster(record));
     } catch (err) {
-      res.status(err.status || 502).json({ error: errorMessage(err) });
+      res.status(err.status || 502).json(infraConnectErrorBody(err));
       return;
     }
     let existing = null;
@@ -584,7 +641,7 @@ export function createInfraRouter({ ensureSettings, saveSettings, applyOptions =
         throw err;
       });
     } catch (err) {
-      res.status(502).json({ error: `读取集群现状失败：${errorMessage(err)}` });
+      res.status(502).json(serverErrorBody(err, 'INFRA_CLUSTER_STATE_FAILED', '读取集群现状失败'));
       return;
     }
 
@@ -915,7 +972,7 @@ export function createInfraRouter({ ensureSettings, saveSettings, applyOptions =
       loadModule('model'), loadModule('render'), loadModule('guard'), loadModule('apply'),
     ]);
     if (!model || !render || !guard || !applyMod) {
-      res.status(503).json({ error: 'AI Infra 能力层未就绪（缺少 model/render/guard/apply 模块）' });
+      res.status(503).json(serverErrorBody(undefined, 'INFRA_MODULE_NOT_READY', 'AI Infra 能力层未就绪（缺少 model/render/guard/apply 模块）'));
       return;
     }
 
@@ -959,7 +1016,7 @@ export function createInfraRouter({ ensureSettings, saveSettings, applyOptions =
     try {
       ({ client } = connectCluster(record));
     } catch (err) {
-      res.status(err.status || 502).json({ error: errorMessage(err) });
+      res.status(err.status || 502).json(infraConnectErrorBody(err));
       return;
     }
 
@@ -983,7 +1040,7 @@ export function createInfraRouter({ ensureSettings, saveSettings, applyOptions =
         if (obj) existingObjects.push(obj);
       }
     } catch (err) {
-      res.status(502).json({ error: `读取集群现状失败，已拒绝写入（无法确认对象归属）：${errorMessage(err)}` });
+      res.status(502).json(serverErrorBody(err, 'INFRA_CLUSTER_STATE_FAILED', '读取集群现状失败，已拒绝写入（无法确认对象归属）'));
       return;
     }
 
@@ -1089,7 +1146,7 @@ export function createInfraRouter({ ensureSettings, saveSettings, applyOptions =
         },
       });
     } catch (err) {
-      res.status(500).json({ ok: false, error: `执行失败：${errorMessage(err)}` });
+      res.status(500).json({ ok: false, ...serverErrorBody(err, 'INFRA_APPLY_FAILED', '执行失败') });
       return;
     }
 
@@ -1206,7 +1263,7 @@ export function createInfraRouter({ ensureSettings, saveSettings, applyOptions =
     if (!record) return;
     const applyMod = await loadModule('apply');
     if (!applyMod) {
-      res.status(503).json({ error: 'AI Infra 能力层未就绪（缺少 apply 模块）' });
+      res.status(503).json(serverErrorBody(undefined, 'INFRA_MODULE_NOT_READY', 'AI Infra 能力层未就绪（缺少 apply 模块）'));
       return;
     }
 
@@ -1270,7 +1327,7 @@ export function createInfraRouter({ ensureSettings, saveSettings, applyOptions =
     try {
       ({ client } = connectCluster(record));
     } catch (err) {
-      res.status(err.status || 502).json({ error: errorMessage(err) });
+      res.status(err.status || 502).json(infraConnectErrorBody(err));
       return;
     }
     try {
@@ -1300,7 +1357,7 @@ export function createInfraRouter({ ensureSettings, saveSettings, applyOptions =
       }
       res.json({ ok: result?.ok === true, steps: result?.steps || [], error: result?.error || null });
     } catch (err) {
-      res.status(500).json({ ok: false, error: `回滚失败：${errorMessage(err)}` });
+      res.status(500).json({ ok: false, ...serverErrorBody(err, 'INFRA_ROLLBACK_FAILED', '回滚失败') });
     }
   });
 
@@ -1314,7 +1371,7 @@ export function createInfraRouter({ ensureSettings, saveSettings, applyOptions =
     if (!record) return;
     const bench = await loadModule('bench');
     if (!bench) {
-      res.status(503).json({ error: 'AI Infra 能力层未就绪（缺少 bench 模块）' });
+      res.status(503).json(serverErrorBody(undefined, 'INFRA_MODULE_NOT_READY', 'AI Infra 能力层未就绪（缺少 bench 模块）'));
       return;
     }
     const target = req.body?.target;
@@ -1421,7 +1478,7 @@ export function createInfraRouter({ ensureSettings, saveSettings, applyOptions =
         }
         res.json({ ...result, gate, report, backfilled });
     } catch (err) {
-      res.status(500).json({ error: `基准失败：${errorMessage(err)}` });
+      res.status(500).json(serverErrorBody(err, 'INFRA_BENCH_FAILED', '基准失败'));
     }
   });
 
@@ -1437,7 +1494,7 @@ export function createInfraRouter({ ensureSettings, saveSettings, applyOptions =
     }
     const model = await loadModule('model');
     if (!model) {
-      res.status(503).json({ error: 'AI Infra 能力层未就绪（缺少 model 模块）' });
+      res.status(503).json(serverErrorBody(undefined, 'INFRA_MODULE_NOT_READY', 'AI Infra 能力层未就绪（缺少 model 模块）'));
       return;
     }
     const validation = model.validateModelService(req.body?.service);
@@ -1449,7 +1506,7 @@ export function createInfraRouter({ ensureSettings, saveSettings, applyOptions =
       return;
     }
     if (typeof saveSettings !== 'function') {
-      res.status(503).json({ error: '当前实例不支持保存定义（缺少 saveSettings）' });
+      res.status(503).json(serverErrorBody(undefined, 'INFRA_SETTINGS_UNSUPPORTED', '当前实例不支持保存定义（缺少 saveSettings）'));
       return;
     }
     const key = `${validation.value.namespace}/${validation.value.name}`;
@@ -1479,7 +1536,7 @@ export function createInfraRouter({ ensureSettings, saveSettings, applyOptions =
       return;
     }
     if (typeof saveSettings !== 'function') {
-      res.status(503).json({ error: '当前实例不支持修改定义（缺少 saveSettings）' });
+      res.status(503).json(serverErrorBody(undefined, 'INFRA_SETTINGS_UNSUPPORTED', '当前实例不支持修改定义（缺少 saveSettings）'));
       return;
     }
     const requested = String(req.params.id || '').trim();
@@ -1509,7 +1566,7 @@ export function createInfraRouter({ ensureSettings, saveSettings, applyOptions =
     const mod = await loadModule('audit');
     const store = await getAuditStore();
     if (!mod || !store) {
-      res.status(503).json({ error: '审计模块未就绪', items: [], total: 0 });
+      res.status(503).json({ ...serverErrorBody(undefined, 'INFRA_AUDIT_NOT_READY', '审计模块未就绪'), items: [], total: 0 });
       return;
     }
     const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 500);
@@ -1531,7 +1588,7 @@ export function createInfraRouter({ ensureSettings, saveSettings, applyOptions =
     if (!record) return;
     const autoscale = await loadModule('autoscale');
     if (!autoscale) {
-      res.status(503).json({ error: '弹性模块未就绪' });
+      res.status(503).json(serverErrorBody(undefined, 'INFRA_AUTOSCALE_NOT_READY', '弹性模块未就绪'));
       return;
     }
     // ?serviceKey=ns/name 指定服务定义；没有就按 query 里的 memoryMiB/coresPercent 临时算。
@@ -1560,7 +1617,7 @@ export function createInfraRouter({ ensureSettings, saveSettings, applyOptions =
   router.post(`${PREFIX}/cache-estimate`, async (req, res) => {
     const cache = await loadModule('modelCache');
     if (!cache) {
-      res.status(503).json({ error: '缓存模块未就绪' });
+      res.status(503).json(serverErrorBody(undefined, 'INFRA_MODEL_CACHE_NOT_READY', '缓存模块未就绪'));
       return;
     }
     const { model, replicas, nodeCount } = req.body || {};

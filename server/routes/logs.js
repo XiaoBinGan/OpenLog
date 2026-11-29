@@ -2,10 +2,13 @@
  * routes/logs.js — 日志查询、持久化历史与 AI 分析/修复
  *
  * 从 server/index.js 抽出。需要 index.js 的模块级状态，通过工厂函数注入：
- *   logs           —— 内存中的实时日志环形缓冲（index.js 的 saveLog() 写入）
+ *   logs           —— 内存中的实时日志环形缓冲（index.js 的 saveLog() 写入，上限 10000）
  *   ensureSettings —— 读取当前生效配置（AI 分析的 apiKey/baseUrl/model）
- *   saveLog        —— 写入环形缓冲并持久化、推送（/api/logs/generate-sample 用）
  *   broadcast      —— 向所有 WS 客户端推送（同一路由用）
+ *
+ * 关于 `saveLog`：index.js 仍会注入它（采集链路走它），但 `/api/logs/generate-sample`
+ * 已改成**批量写**（见 bulkPrependLogs / broadcastLogShards），不再逐条调用 ——
+ * 那里的「逐条 saveLog + 逐条 broadcast」正是 P3-4 的写放大来源。因此本文件不取这个注入。
  *
  * 数据库访问直接 import db 层；不引用 index.js 的其它内部符号。
  */
@@ -60,6 +63,42 @@ export function timestampParam(value) {
   if (!value) return null;
   const ts = Math.floor(new Date(value).getTime() / 1000);
   return Number.isFinite(ts) ? ts : null;
+}
+
+// ─── 5xx 错误契约（P2-6 在本路由的落地）──────────────────────────────
+/**
+ * `error` 是给前端 toast 的中文文案，`code` 是给程序判断的稳定标识，
+ * `detail` 是 `errorMessage(err)` 的**摘要**：单行、≤200 字、绝不含 stack。
+ *
+ * 为什么 5xx 还要带 detail：全项目 86 处 `{ error: err.message }` 的教训是
+ * 「什么都不给」会让排查成本爆炸；但把 stack / SQL / 文件路径直接回给调用方同样不行，
+ * 所以只回一句摘要（真正的堆栈留在服务端日志里）。
+ */
+const ERROR_DETAIL_MAX = 200;
+
+/** errorMessage(err) → 单行摘要（去掉堆栈行、截断到 ERROR_DETAIL_MAX） */
+export function summarizeErrorDetail(err) {
+  const text = String(errorMessage(err) ?? '')
+    .split('\n')
+    .filter((line) => !/^\s+at\s/.test(line) && !line.includes('node:internal'))
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return undefined;
+  return text.length > ERROR_DETAIL_MAX ? `${text.slice(0, ERROR_DETAIL_MAX - 1)}…` : text;
+}
+
+/**
+ * 5xx 响应体：`{ error, code, detail? }`。状态码由调用方决定，这里只拼 body。
+ * @param {unknown} err  原始异常
+ * @param {string} code  稳定标识（`LOGS_*`）
+ * @param {string} error 中文可读文案
+ */
+export function serverErrorBody(err, code, error) {
+  const body = { error, code };
+  const detail = summarizeErrorDetail(err);
+  if (detail) body.detail = detail;
+  return body;
 }
 
 /**
@@ -126,7 +165,86 @@ export function sampleCountParam(bodyValue, queryValue) {
   return { count: parsed, truncated: false, requested: parsed };
 }
 
-export default function createLogsRouter({ logs, ensureSettings, saveLog, broadcast }) {
+// ─── generate-sample 的批量写（P3-4 写放大）────────────────────────────
+/**
+ * 内存环形缓冲上限。**必须与 index.js 的 saveLog() 一致**（那边是
+ * `logs.unshift(log); if (logs.length > 10000) logs.pop();`）：
+ * 批量路径自己维护上限，两处写成不同数字会让「日志页最多显示多少条」随入口而变。
+ */
+export const LOG_BUFFER_MAX = 10000;
+
+/** 广播分片大小：每片 50 条，片间用 setImmediate 让出事件循环 */
+export const BROADCAST_SHARD_SIZE = 50;
+
+/**
+ * 把 entries 按「最新在前」一次性并入内存缓冲，返回并入后的长度。
+ *
+ * 语义必须与逐条 `logs.unshift(log)` 完全等价：`[e1,e2,e3]` 逐条 unshift 的结果是
+ * `[e3,e2,e1, ...旧的]`，即「生成顺序的**逆序**在前，最老的留在末尾」。
+ *
+ * 为什么不逐条 unshift：unshift 每次都要把已有元素整体后移，缓冲满载（10000）时
+ * count=1000 就是 1000 × 10000 次元素搬移 —— 这是 O(n²) 写放大，CPU 尖峰的来源。
+ * 这里先算出最终数组（一次 concat，O(n)），再**原地**写回同一个数组对象：
+ * index.js 注入的就是这个引用，所以不能改成 `logs = next`（那样两边就断了）。
+ *
+ * @param {Array} buffer   注入的内存缓冲（原地修改）
+ * @param {Array} entries  按生成顺序排列的新日志（entries[0] 最旧）
+ * @returns {number} 并入后的缓冲长度（≤ LOG_BUFFER_MAX）
+ */
+export function bulkPrependLogs(buffer, entries) {
+  const list = Array.isArray(entries) ? entries : [];
+  if (list.length === 0) return buffer.length;
+  // 逆序 + 拼接 + 截断：一次算完最终形状，不再逐条搬数组
+  const next = list.slice().reverse().concat(buffer).slice(0, LOG_BUFFER_MAX);
+  // 原地覆盖：`buffer.splice(0, len, ...next)` 会摊开上万个实参（有引擎实参上限风险），
+  // 改成「长度归零 + 分块 push」——仍然是 O(n) 一次写入，不会触发 O(n²)。
+  buffer.length = 0;
+  for (let i = 0; i < next.length; i += 512) {
+    buffer.push(...next.slice(i, i + 512));
+  }
+  return buffer.length;
+}
+
+/**
+ * 把 entries 切成每片 size 条（最后一片可能不足）。纯函数，便于单测。
+ * @param {Array} entries
+ * @param {number} [size]
+ * @returns {Array<Array>}
+ */
+export function shardEntries(entries, size = BROADCAST_SHARD_SIZE) {
+  const list = Array.isArray(entries) ? entries : [];
+  const step = Number.isInteger(size) && size > 0 ? size : BROADCAST_SHARD_SIZE;
+  const shards = [];
+  for (let i = 0; i < list.length; i += step) shards.push(list.slice(i, i + step));
+  return shards;
+}
+
+/**
+ * 分片广播：每片逐条 `broadcast({ type:'log', data: entry })`。
+ *
+ * 单条消息格式**保持不变**（前端按 `type === 'log'` 逐条渲染，不需要改），
+ * 变的是节奏：第一片同步发出（请求路径上立即可见），之后每片之间用 `setImmediate`
+ * 让出事件循环 —— 否则 1000 条同步 broadcast 会把 WS 写缓冲打满、把事件循环卡住。
+ *
+ * @param {Array} entries               按生成顺序排列的新日志
+ * @param {(msg: object) => void} broadcast  注入的广播函数
+ * @param {(fn: Function) => unknown} [schedule] 可注入的调度器（测试用，默认 setImmediate）
+ * @returns {number} 实际广播的条数
+ */
+export function broadcastLogShards(entries, broadcast, schedule = (fn) => setImmediate(fn)) {
+  const shards = shardEntries(entries);
+  let index = 0;
+  const flush = () => {
+    const shard = shards[index++];
+    if (!shard) return;
+    for (const entry of shard) broadcast({ type: 'log', data: entry });
+    if (index < shards.length) schedule(flush);
+  };
+  flush();
+  return Array.isArray(entries) ? entries.length : 0;
+}
+
+export default function createLogsRouter({ logs, ensureSettings, broadcast }) {
   const router = express.Router();
 
   // ─── 演示模式（OPENLOG_DEMO=1）───────────────────────────────────────
@@ -245,7 +363,7 @@ router.get('/api/logs/history', async (req, res) => {
     
     res.json({ logs: filtered, total: filtered.length, source: 'database' });
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    res.status(500).json(serverErrorBody(err, 'LOGS_HISTORY_FAILED', '读取历史日志失败'));
   }
 });
 
@@ -266,7 +384,7 @@ router.delete('/api/logs/history', async (req, res) => {
     
     res.json({ deleted: result.changes, cutoffDate: new Date(cutoffTs * 1000).toISOString() });
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    res.status(500).json(serverErrorBody(err, 'LOGS_HISTORY_DELETE_FAILED', '清理历史日志失败'));
   }
 });
 
@@ -374,9 +492,10 @@ ${analyzeLogs.map(l => `[${l.timestamp}] [${l.level}] ${l.message}`).join('\n')}
     res.json({ analysis: analysisResult });
   } catch (err) {
     console.error('AI Analysis error:', err);
-    
-    // 更友好的错误信息
-    let errorMsg = errorMessage(err);
+
+    // 契约：5xx 的 `error` 一律中文（前端直接 toast 它），原始报错进 `detail`。
+    // 下面四类是可诊断的已知失败，单独给人话；其余统一兜底文案。
+    let errorMsg = '日志分析失败：模型服务返回错误';
     if (err.code === 'ECONNREFUSED') {
       errorMsg = '无法连接到 API 服务器。请检查服务是否已启动。';
     } else if (err.status === 401) {
@@ -386,8 +505,8 @@ ${analyzeLogs.map(l => `[${l.timestamp}] [${l.level}] ${l.message}`).join('\n')}
     } else if (err.status === 429) {
       errorMsg = 'API 请求频率超限。请稍后重试。';
     }
-    
-    res.status(500).json({ error: errorMsg });
+
+    res.status(500).json(serverErrorBody(err, 'LOGS_ANALYZE_FAILED', errorMsg));
   }
 });
 
@@ -452,7 +571,7 @@ ${filePath ? `可能相关的文件：${filePath}` : ''}
     });
   } catch (err) {
     console.error('AI Fix error:', err);
-    res.status(500).json({ error: errorMessage(err) });
+    res.status(500).json(serverErrorBody(err, 'LOGS_FIX_FAILED', '生成 AI 修复建议失败'));
   }
 });
 
@@ -512,6 +631,7 @@ router.post('/api/logs/generate-sample', (req, res) => {
     'Disk usage above threshold: 90%',
     'API response time degraded: 2.5s'
   ];
+  const sources = ['app.log', 'access.log', 'error.log', 'system.log'];
 
   // 243 生产报告 P3-4：这行原来是写死的 `Math.floor(Math.random() * 10) + 5`
   // —— 请求体/query 里的 count 被彻底忽略，传 500 也只回 5–14 条。
@@ -519,23 +639,33 @@ router.post('/api/logs/generate-sample', (req, res) => {
   // 缺失/非法回退随机 5–14（保持原来的「演示感」）。
   const { count, truncated, requested } = sampleCountParam(req.body?.count, req.query?.count);
 
+  // 写放大（P3-4 同一处）：原来这个循环里既 `saveLog(log)` 又 `broadcast(...)`，
+  // count=1000 时是 1000 次 unshift（每次搬动最多 10000 个元素 → O(n²)）
+  // + 1000 次同步 JSON.stringify/socket.write（WS 写缓冲打满、事件循环被占住）。
+  // 现在拆成三步：先在内存里把 N 条**行**算出来（格式与逐条生成完全一致），
+  // 再一次性并入缓冲，最后分片广播。
+  const entries = [];
   for (let i = 0; i < count; i++) {
     const level = levels[Math.floor(Math.random() * levels.length)];
     const message = messages[Math.floor(Math.random() * messages.length)];
-    const source = ['app.log', 'access.log', 'error.log', 'system.log'][Math.floor(Math.random() * 4)];
+    const source = sources[Math.floor(Math.random() * sources.length)];
 
-    const log = {
+    entries.push({
       id: uuidv4(),
       timestamp: new Date(Date.now() - Math.random() * 3600000).toISOString(),
       level,
       message: `${message} [${Math.random().toString(36).substring(7)}]`,
       source,
       metadata: JSON.stringify({ generated: true })
-    };
-
-    saveLog(log);
-    broadcast({ type: 'log', data: log });
+    });
   }
+
+  // ① 批量入内存缓冲（一次 O(n) 覆盖，替代 N 次 unshift；上限 10000 不变）
+  bulkPrependLogs(logs, entries);
+
+  // ② 分片广播：仍是「一条一个 { type:'log', data: entry }」（前端契约不变），
+  //    只是每 50 条之间让出一次事件循环。
+  broadcastLogShards(entries, broadcast);
 
   // 响应里的 count 必须是**实际生成的条数**：原来的隐患是一旦参数生效却仍回旧值，
   // 调用方会拿到「count: 500」而缓冲/WS 里只有 10 条，断言与排查都会跑偏。

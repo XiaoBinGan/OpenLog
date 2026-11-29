@@ -244,6 +244,34 @@ export async function streamDemoChatReply(res) {
   }
 }
 
+// ─── 5xx 错误契约（P2-6 在本路由的落地）──────────────────────────────
+/** `detail` 摘要上限（单行、≤200 字、不含 stack） */
+const ERROR_DETAIL_MAX = 200;
+
+/** errorMessage(err) → 单行摘要（去掉堆栈行、截断到 ERROR_DETAIL_MAX） */
+export function summarizeErrorDetail(err) {
+  const text = String(errorMessage(err) ?? '')
+    .split('\n')
+    .filter((line) => !/^\s+at\s/.test(line) && !line.includes('node:internal'))
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return undefined;
+  return text.length > ERROR_DETAIL_MAX ? `${text.slice(0, ERROR_DETAIL_MAX - 1)}…` : text;
+}
+
+/**
+ * 5xx 响应体：`{ error, code, detail? }`。
+ * `error` 是前端 toast 用的中文文案，`code` 是稳定标识（`CHAT_*`），
+ * `detail` 是原始报错的摘要（堆栈只留在服务端日志里）。
+ */
+export function serverErrorBody(err, code, error) {
+  const body = { error, code };
+  const detail = summarizeErrorDetail(err);
+  if (detail) body.detail = detail;
+  return body;
+}
+
 export default function createChatRouter({
   ensureSettings, buildAssistantContext, executeAssistantTool,
 }) {
@@ -500,11 +528,16 @@ ${buildAssistantContext()}`;
     } catch (err) {
       console.error('Chat API error:', errorMessage(err));
       // 把「不支持 tools」这类可诊断的错误说得更具体
-      const hint = isToolUnsupportedError(err)
+      const toolUnsupported = isToolUnsupportedError(err);
+      const hint = toolUnsupported
         ? `当前推理服务（${ENGINE_HINTS[engine]?.name || engine}）不支持原生工具调用：${ENGINE_HINTS[engine]?.toolHint || ''}`
         : errorMessage(err);
-      if (!res.headersSent) res.status(500).json({ error: hint });
-      else { res.write(`data: ${JSON.stringify({ error: hint })}\n\n`); res.end(); }
+      if (!res.headersSent) {
+        // 5xx 契约：error 中文 + CHAT_* code + detail（原始报错摘要）
+        res.status(500).json(toolUnsupported
+          ? serverErrorBody(err, 'CHAT_TOOL_UNSUPPORTED', hint)
+          : serverErrorBody(err, 'CHAT_COMPLETION_FAILED', '对话生成失败'));
+      } else { res.write(`data: ${JSON.stringify({ error: hint })}\n\n`); res.end(); }
     }
   });
 
@@ -538,7 +571,10 @@ ${buildAssistantContext()}`;
       const result = await executeAssistantTool(tool, args || {});
       res.json({ result, durationMs: Date.now() - startedAt });
     } catch (err) {
-      res.status(500).json({ error: errorMessage(err), durationMs: Date.now() - startedAt });
+      res.status(500).json({
+        ...serverErrorBody(err, 'CHAT_TOOL_RETRY_FAILED', '工具重跑失败'),
+        durationMs: Date.now() - startedAt,
+      });
     }
   });
 

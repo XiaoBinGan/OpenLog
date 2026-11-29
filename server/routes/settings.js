@@ -171,6 +171,12 @@ export const SETTINGS_SCHEMA = {
   containerLogWatchEnabled: { type: 'boolean', label: '容器实时错误提醒开关' },
   containerLogWatchInterval: { type: 'number', integer: true, label: '容器实时轮询间隔（ms）', min: 1000, max: 3600000 },
   containerLogWatchLevels: { type: 'levelArray', label: '容器实时提醒等级' },
+  // 容器日志「入日志流」的等级：与上面的弹窗等级是**两个独立键**，共用同一套 levelArray
+  // 校验规则（大小写归一、去重、非白名单值整体 400），但默认可不同 —— 弹窗默认两级，
+  // 入流默认三级（WARN 不弹窗，但要在日志页里查得到）。缺这个登记会导致
+  // PUT /api/settings 以 UNKNOWN_SETTING_KEY 拒绝，所以 index.js 的 defaultSettings
+  // 与这里是成对维护的（完整性测试见 settings-validation.test.js 的「schema 覆盖度」）。
+  containerLogStreamLevels: { type: 'levelArray', label: '容器日志入流等级' },
   containerHealthStaleHours: { type: 'number', integer: true, label: '历史容器判定小时数', min: 0, max: 8760 },
   containerHealthIgnoreUnobserved: { type: 'boolean', label: '忽略无观测容器' },
 
@@ -697,10 +703,13 @@ export default function createSettingsRouter({
     }
 
     // 实时错误提醒：开关 / 间隔 / 等级变化都要重建定时器
+    // 入流等级（containerLogStreamLevels）只在构造 watcher 时读一次，所以也必须重建，
+    // 否则「改完设置要重启容器才生效」。
     if (
       touched('containerLogWatchEnabled')
       || touched('containerLogWatchInterval')
       || touched('containerLogWatchLevels')
+      || touched('containerLogStreamLevels')
     ) {
       restartContainerLogWatch?.();
     }

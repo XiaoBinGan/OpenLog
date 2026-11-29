@@ -880,6 +880,10 @@ app.use((req, res, next) => {
     return res.status(503).json({
       error: '数据库未就绪：服务启动时数据库初始化失败。请检查 OPENLOG_DB_TYPE / OPENLOG_DATABASE_URL'
         + '（PostgreSQL 密码要与 openlog-pg 容器一致）或数据目录写权限，修正后重启容器。',
+      // 统一错误契约（P2-6）：5xx 也要有稳定 code，客户端不必匹配中文文案。
+      // detail 只放可公开的一句话，**不放** stack / 底层 err.message（可能含 SQL、路径、凭据）。
+      code: 'SERVER_DB_NOT_READY',
+      detail: 'API 已被数据库就绪闸门拦截（/api/health 的 dbReady=false）',
       dbReady: false,
     });
   }
@@ -936,9 +940,16 @@ const defaultSettings = {
   // 容器日志实时错误提醒（增量 tail，命中 ERROR/FATAL 立即弹框）
   containerLogWatchEnabled: true,
   containerLogWatchInterval: 5000,    // ms，实时轮询间隔
-  // 容器日志的告警级别（弹窗）。v1.7.1 之前只被 `||` 兜底读过、没有默认值，
+  // 容器日志的告警级别（**弹窗**）。v1.7.1 之前只被 `||` 兜底读过、没有默认值，
   // 导致 PUT /api/settings 的副作用矩阵漏了它；补进 defaultSettings 后能被 schema 覆盖。
   containerLogWatchLevels: ['ERROR', 'FATAL'],
+  // 容器日志的**入日志流**级别（与上面的弹窗级别是两个独立键，语义不同、默认值也不同）：
+  //   · 弹窗 = 打断式提醒，WARN 太吵 → 默认两级 ERROR/FATAL；
+  //   · 入流 = 日志页可查/可筛/可搜的内容，WARN 属于该看的东西 → 默认三级。
+  // v1.7.2 时这一项在 createContainerLogWatcher() 里硬编码成 ['ERROR','FATAL','WARN']，
+  // 导致「日志流里能看到哪些级别」不可配置；现在落到设置里（schema 见 routes/settings.js）。
+  // 注意：不要把 containerLogWatchLevels 当成入流级别用 —— 那会让 WARN 从日志页消失。
+  containerLogStreamLevels: ['ERROR', 'FATAL', 'WARN'],
   // 健康检查过滤：退出超过 N 小时的容器算历史遗留，不进「问题容器」
   // （0 = 不过滤，全都报）。生产上 51 个"问题"里 41 个是几个月前退出的旧容器。
   containerHealthStaleHours: 24,
@@ -2008,7 +2019,37 @@ function restartContainerPatrol() {
 // 按 5s 增量 tail 运行中容器的日志，命中 ERROR/FATAL 立刻广播 → 前端弹 toast。
 let containerLogWatcher = null;
 
-function createContainerLogWatcher() {
+/**
+ * 入日志流级别的默认值（三级）。
+ *
+ * 只用于**读侧兜底**：设置里没有 `containerLogStreamLevels`（老配置、手写 settings.json）
+ * 或归一化后什么都不剩时用它。写侧不靠它 —— PUT /api/settings 对非法等级是 400。
+ */
+export const CONTAINER_LOG_STREAM_DEFAULT_LEVELS = Object.freeze(['ERROR', 'FATAL', 'WARN']);
+
+/**
+ * 把设置里的 `containerLogStreamLevels` 归一化成 watcher 能用的入流级别。
+ *
+ * 为什么读侧要过滤而不是信任存量值：settings.json 可以被手改、旧版本也可能落过脏值，
+ * 而 `includes()` 遇到非字符串/未知等级是**永假** —— 那会让日志页静默一条都不入流，
+ * 而配置页还显示「已配置」。这与 logPersistenceLevels 的处理口径完全一致
+ * （见 saveLog() 里的 normalizeStoredLevels 用法）：
+ *   · 非数组（键缺失）→ 回落默认三级；
+ *   · 数组 → 丢掉非法项、大小写归一、去重；
+ *   · 归一化后为空（整份配置都是脏值，或用户显式存了 []）→ 也回落默认三级。
+ *     这一步是**刻意**与 watcher 自身的兜底错开的：watcher 把空 streamLevels 当作
+ *     「未配置」从而回落到 toast 等级，那会让入流级别被 containerLogWatchLevels 影响。
+ *     入流级别必须只由 containerLogStreamLevels 决定，两个键互不串味。
+ *
+ * @param {unknown} value 设置里的原始值
+ * @returns {string[]} 大写、去重后的等级数组（永不为空）
+ */
+export function resolveContainerLogStreamLevels(value) {
+  const levels = normalizeStoredLevels(value, [...CONTAINER_LOG_STREAM_DEFAULT_LEVELS]);
+  return levels.length > 0 ? levels : [...CONTAINER_LOG_STREAM_DEFAULT_LEVELS];
+}
+
+export function createContainerLogWatcher() {
   // 跳过 OpenLog 自身容器：它自己的告警日志里带 [ERROR] 字样，监听自己会自激放大
   const selfId = detectSelfContainerId();
   return new ContainerLogWatcher({
@@ -2055,8 +2096,11 @@ function createContainerLogWatcher() {
     /**
      * 日志流比 toast 宽一档：243 实测 `docker logs` 里 197 条 ERROR/WARN，
      * 而日志页显示 0 条。WARN 不该弹窗打断人，但必须能在日志页里筛/搜出来。
+     *
+     * 级别来自设置项 `containerLogStreamLevels`（默认三级），**不是**
+     * `containerLogWatchLevels`（弹窗两级）—— 两个键各管一段，混用会让 WARN 从日志页消失。
      */
-    streamLevels: ['ERROR', 'FATAL', 'WARN'],
+    streamLevels: resolveContainerLogStreamLevels(ensureSettings().containerLogStreamLevels),
   });
 }
 

@@ -15,13 +15,41 @@ import { demoMachines, demoAlertConfigs } from '../demo/fixtures-assistant.js';
 
 const router = express.Router();
 
+// ─── 统一 5xx 错误体 ──────────────────────────────────────────
+// 契约：{ error: <中文业务描述>, code: 'SKILLS_<WHAT>', detail?: '<摘要>' }
+//   · error   —— 中文业务描述，可直接展示给用户
+//   · code    —— 稳定机器码，前端据此分支，不再匹配中文文案
+//   · detail  —— errorMessage(err) 摘要：压平换行、剔掉 stack、≤200 字
+// 状态码与成功响应形状一律不动。
+const SKILLS_DETAIL_MAX = 200;
+
+/** errorMessage(err) → 单行、无 stack、≤200 字的摘要；无内容时返回 undefined。 */
+function errorDetail(err) {
+  const flat = String(errorMessage(err) ?? '')
+    .split('\n')
+    .filter((line) => !/^\s*at\s/.test(line) && !line.includes('node:internal'))
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!flat) return undefined;
+  return flat.length > SKILLS_DETAIL_MAX ? `${flat.slice(0, SKILLS_DETAIL_MAX - 1)}…` : flat;
+}
+
+/** 统一的 5xx 应答。detail 为空时整个字段省略。 */
+function fail(res, status, error, code, err) {
+  const body = { error, code };
+  const detail = errorDetail(err);
+  if (detail) body.detail = detail;
+  return res.status(status).json(body);
+}
+
 // 获取所有技能
 router.get('/api/skills', async (req, res) => {
   try {
     const skills = await listSkills();
     res.json({ skills });
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '读取技能列表失败', 'SKILLS_READ_FAILED', err);
   }
 });
 
@@ -35,7 +63,7 @@ router.post('/api/skills', async (req, res) => {
     await createSkill(skill);
     res.json({ success: true, skill });
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '创建技能失败', 'SKILLS_CREATE_FAILED', err);
   }
 });
 
@@ -52,7 +80,7 @@ router.put('/api/skills/:id', async (req, res) => {
     await updateSkill(req.params.id, { name, command, description, content, category });
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '保存技能失败', 'SKILLS_UPDATE_FAILED', err);
   }
 });
 
@@ -66,7 +94,7 @@ router.delete('/api/skills/:id', async (req, res) => {
     await deleteSkill(req.params.id);
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '删除技能失败', 'SKILLS_DELETE_FAILED', err);
   }
 });
 
@@ -79,7 +107,7 @@ router.get('/api/machines', async (req, res) => {
     const machines = await listMachines();
     res.json({ machines });
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '读取机器列表失败', 'SKILLS_MACHINES_FAILED', err);
   }
 });
 
@@ -91,7 +119,7 @@ router.get('/api/alerts', async (req, res) => {
     const configs = await listAlertConfigs();
     res.json({ configs });
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '读取告警配置失败', 'SKILLS_ALERTS_READ_FAILED', err);
   }
 });
 
@@ -116,7 +144,7 @@ router.put('/api/alerts', async (req, res) => {
     await upsertAlertConfig(config);
     res.json({ success: true, config });
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '保存告警配置失败', 'SKILLS_ALERTS_SAVE_FAILED', err);
   }
 });
 

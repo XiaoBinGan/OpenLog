@@ -109,6 +109,67 @@ function badGateway(message) {
   return err;
 }
 
+// ─── 5xx 错误契约（P2-6 在本路由的落地）──────────────────────────────
+/** `detail` 摘要上限（单行、≤200 字、不含 stack） */
+const ERROR_DETAIL_MAX = 200;
+
+/** errorMessage(err) → 单行摘要（去掉堆栈行、截断到 ERROR_DETAIL_MAX） */
+export function summarizeErrorDetail(err) {
+  const text = String(errorMessage(err) ?? '')
+    .split('\n')
+    .filter((line) => !/^\s+at\s/.test(line) && !line.includes('node:internal'))
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return undefined;
+  return text.length > ERROR_DETAIL_MAX ? `${text.slice(0, ERROR_DETAIL_MAX - 1)}…` : text;
+}
+
+/** 5xx 状态码 → 稳定错误码（`K8S_OPS_*`）；个别端点可用第 4 个参数覆盖 */
+const K8S_OPS_5XX_CODE = Object.freeze({
+  500: 'K8S_OPS_INTERNAL_ERROR',
+  502: 'K8S_OPS_UPSTREAM_FAILED',
+  503: 'K8S_OPS_SERVICE_UNAVAILABLE',
+  504: 'K8S_OPS_TIMEOUT',
+});
+
+/**
+ * 5xx 的 `error` 必须能直接给前端 toast（中文）。
+ * 上游/传输层的英文报错补一句中文前缀，原文完整保留在 `detail` 里 ——
+ * 「ECONNREFUSED / deadline exceeded / i/o timeout」这类诊断信息一个字都不丢。
+ */
+function chineseError(text, fallback) {
+  const value = String(text ?? '').trim();
+  if (!value) return fallback;
+  return /[\u4e00-\u9fa5]/.test(value) ? value : `${fallback}：${value}`;
+}
+
+/** 5xx 契约体 `{ error, code, detail? }`（4xx 保持原本的 `{ error }`，前端已在用） */
+function json5xx(res, status, err, code, fallbackError) {
+  const stable = /^K8S_OPS_[A-Z0-9_]+$/.test(String(code ?? ''))
+    ? code
+    : (K8S_OPS_5XX_CODE[status] || 'K8S_OPS_REQUEST_FAILED');
+  const body = { error: chineseError(errorMessage(err), fallbackError), code: stable };
+  const detail = summarizeErrorDetail(err);
+  if (detail) body.detail = detail;
+  res.status(status).json(body);
+}
+
+/**
+ * body-parser 的错误类型 → 契约化的状态码/编码/文案。
+ *
+ * 与 server/index.js 的 `API_ERROR_TYPE_MAP` 是**同一份契约**：这个路由级中间件
+ * 会先于全局中间件接管 `/api/k8s/ops/*`，所以那边的 `code` 这里必须一模一样地补上，
+ * 否则「请求体不是合法 JSON」在 ops 路由上会缺 `INVALID_JSON`（= 本轮要修的那个洞）。
+ */
+const BODY_PARSER_ERROR_MAP = Object.freeze({
+  'entity.parse.failed': { status: 400, code: 'INVALID_JSON', error: '请求体不是合法 JSON' },
+  // 本路由自己挂的 parser 上限是 256kb（不是全局的 10MB），文案别写错
+  'entity.too.large': { status: 413, code: 'PAYLOAD_TOO_LARGE', error: '请求体超过允许大小（本接口上限 256KB）' },
+  'encoding.unsupported': { status: 415, code: 'UNSUPPORTED_ENCODING', error: '不支持的请求体编码' },
+  'request.aborted': { status: 400, code: 'REQUEST_ABORTED', error: '请求在完成前被中断' },
+});
+
 /**
  * 统一错误出口。
  *
@@ -117,11 +178,15 @@ function badGateway(message) {
  * 其余（401/403/409/5xx）一律折成 502：上游 403 是「kubeconfig 账号缺 RBAC 权限」，
  * 如果原样返回 403，前端会误判成「写开关没开」，而那个 403 的响应体里没有 readOnly。
  */
-function sendError(res, err, fallbackStatus = 502) {
+function sendError(res, err, fallbackStatus = 502, code) {
   const explicit = Number(err?.statusCode);
   const upstreamStatus = err?.upstream === true ? Number(err?.status) : NaN;
   let status = Number.isFinite(explicit) && explicit > 0 ? explicit : fallbackStatus;
   if (!Number.isFinite(explicit) && upstreamStatus === 404) status = 404;
+  if (status >= 500) {
+    json5xx(res, status, err, code, 'Kubernetes 写操作失败');
+    return;
+  }
   res.status(status).json({ error: errorMessage(err) });
 }
 
@@ -718,6 +783,10 @@ export function createK8sOpsRouter(deps = {}) {
    * 请求体不是合法 JSON 时，body-parser 会带着 status=400 把错误抛给错误中间件。
    * express 默认会回一段 HTML，前端拿到的就不是 `{ error }` 了 —— 这里统一成 JSON。
    * 其它错误（没有 status 的）继续往下传，不影响全局错误处理。
+   *
+   * ⚠️ 这个中间件在**路由级**，会先于 server/index.js 的全局契约中间件接管
+   * `/api/k8s/ops/*` 的 body 解析错误。所以全局契约里的 `code` 必须在这里也补齐，
+   * 否则同一个「请求体写错」在 ops 路由上少一个 `INVALID_JSON`，前端的分支就走偏了。
    */
   router.use((err, _req, res, next) => {
     const status = Number(err?.status ?? err?.statusCode);
@@ -725,10 +794,18 @@ export function createK8sOpsRouter(deps = {}) {
       next(err);
       return;
     }
-    const message = err?.type === 'entity.parse.failed'
-      ? '请求体不是合法 JSON'
-      : (errorMessage(err) || '请求处理失败');
-    res.status(status).json({ error: message });
+    // 与 server/index.js 的 API_ERROR_TYPE_MAP 对齐（同一份 type → code/文案）
+    const mapped = BODY_PARSER_ERROR_MAP[err?.type];
+    if (mapped) {
+      res.status(mapped.status).json({ error: mapped.error, code: mapped.code });
+      return;
+    }
+    if (status >= 500) {
+      // 5xx：中文文案 + K8S_* 稳定码 + detail 摘要（裸 `{ error }` 会破坏统一契约）
+      json5xx(res, status, err, 'K8S_OPS_REQUEST_FAILED', '请求处理失败');
+      return;
+    }
+    res.status(status).json({ error: errorMessage(err) || '请求处理失败' });
   });
 
   return router;

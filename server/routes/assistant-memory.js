@@ -19,6 +19,33 @@ const router = express.Router();
 export const ASSISTANT_MEMORY_DIR = path.join(__dirname, '..', '..', 'assistant_memory');
 if (!fs.existsSync(ASSISTANT_MEMORY_DIR)) fs.mkdirSync(ASSISTANT_MEMORY_DIR, { recursive: true });
 
+// ─── 5xx 错误契约（P2-6 在本路由的落地）──────────────────────────────
+/** `detail` 摘要上限（单行、≤200 字、不含 stack） */
+const ERROR_DETAIL_MAX = 200;
+
+/** errorMessage(e) → 单行摘要（去掉堆栈行、截断到 ERROR_DETAIL_MAX） */
+export function summarizeErrorDetail(e) {
+  const text = String(errorMessage(e) ?? '')
+    .split('\n')
+    .filter((line) => !/^\s+at\s/.test(line) && !line.includes('node:internal'))
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return undefined;
+  return text.length > ERROR_DETAIL_MAX ? `${text.slice(0, ERROR_DETAIL_MAX - 1)}…` : text;
+}
+
+/**
+ * 5xx 响应体：`{ error, code, detail? }`。
+ * `error` 是中文可读文案，`code` 是稳定标识（`MEMORY_*`），`detail` 是原始报错摘要。
+ */
+export function serverErrorBody(e, code, error) {
+  const body = { error, code };
+  const detail = summarizeErrorDetail(e);
+  if (detail) body.detail = detail;
+  return body;
+}
+
 /**
  * 把用户提供的名字消毒成安全的文件名。
  *
@@ -62,7 +89,7 @@ router.get('/api/assistant/memory', (req, res) => {
       .sort((a, b) => b.updatedAt - a.updatedAt);
     res.json({ files });
   } catch (e) {
-    res.status(500).json({ error: errorMessage(e) });
+    res.status(500).json(serverErrorBody(e, 'MEMORY_LIST_FAILED', '读取知识库文件列表失败'));
   }
 });
 
@@ -81,7 +108,7 @@ router.post('/api/assistant/memory', (req, res) => {
     fs.writeFileSync(filePath, content, 'utf8');
     res.json({ success: true, name: fileName });
   } catch (e) {
-    res.status(500).json({ error: errorMessage(e) });
+    res.status(500).json(serverErrorBody(e, 'MEMORY_WRITE_FAILED', '写入知识库文件失败'));
   }
 });
 
@@ -100,7 +127,7 @@ router.delete('/api/assistant/memory/:name', (req, res) => {
     if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
     res.json({ success: true });
   } catch (e) {
-    res.status(500).json({ error: errorMessage(e) });
+    res.status(500).json(serverErrorBody(e, 'MEMORY_DELETE_FAILED', '删除知识库文件失败'));
   }
 });
 

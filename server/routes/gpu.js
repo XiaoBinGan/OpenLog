@@ -12,6 +12,31 @@ import { queryHostGpu } from '../gpu-host-ssh.js';
 import { isDemoMode, DEMO_DISABLED } from '../demo/mode.js';
 import * as demoFixtures from '../demo/fixtures.js';
 
+// ─── 5xx 统一错误契约（与全局错误中间件同形状）─────────────────────────────
+//
+// 全局中间件只兜「未捕获」的异常；这里 catch 住的失败原本直接回
+// `{ error: errorMessage(err) }` —— 英文底层信息 + 没有 code。
+// 统一成 { error: 中文业务描述, code: 'GPU_<WHAT>', detail?: 底层摘要 }。
+const DETAIL_MAX_LEN = 200;
+
+/** 把任意抛出物（或已有字符串）收敛成一行摘要，≤200 字；无内容时返回 undefined */
+export function errorDetail(value) {
+  const text = String(
+    typeof value === 'string' ? value : errorMessage(value),
+  ).replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!text) return undefined;
+  return text.length > DETAIL_MAX_LEN ? `${text.slice(0, DETAIL_MAX_LEN - 1)}…` : text;
+}
+
+/** 5xx 响应体：{ error, code, detail? } —— detail 为空时不出现在响应里 */
+function fail(res, status, error, code, value) {
+  const body = { error, code };
+  // 只有真的带了底层抛出物时才写 detail —— 纯状态类 5xx（如 503 采集器未启动）不编造原因。
+  const detail = value === undefined ? undefined : errorDetail(value);
+  if (detail) body.detail = detail;
+  return res.status(status).json(body);
+}
+
 const router = express.Router();
 
 // ─── 演示模式（OPENLOG_DEMO=1）────────────────────────────────────────
@@ -70,7 +95,7 @@ router.get('/api/gpu/local', async (req, res) => {
     gpuCache = { devices, summary, time: Date.now() };
     res.json({ devices, summary });
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '获取本地 GPU 列表失败', 'GPU_LOCAL_QUERY_FAILED', err);
   }
 });
 
@@ -99,7 +124,7 @@ router.get('/api/gpu/remote-server/:serverId', async (req, res) => {
     const { devices, summary } = gpu.buildRemoteGPUPayload(gpuResult.stdout || '', procStdout);
     res.json({ devices, summary });
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '获取该服务器的 GPU 列表失败', 'GPU_REMOTE_SERVER_QUERY_FAILED', err);
   }
 });
 router.get('/api/gpu/remote', async (req, res) => {
@@ -107,12 +132,12 @@ router.get('/api/gpu/remote', async (req, res) => {
   if (isDemoMode()) return res.json(demoJson(demoGpuDevices(req.query?.serverId)));
   try {
     const { host, sshUser, sshPassword, sshKeyPath, sshPort } = req.query;
-    if (!host || !sshUser) return res.status(400).json({ error: 'host and sshUser required' });
+    if (!host || !sshUser) return res.status(400).json({ error: '缺少 host 或 sshUser 参数', code: 'GPU_HOST_REQUIRED' });
     const devices = await gpu.getRemoteGPUs(host, sshUser, sshPassword, sshKeyPath, parseInt(sshPort) || 22);
     const summary = gpu.getGPUSummary(devices);
     res.json({ devices, summary });
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '获取远程 GPU 列表失败', 'GPU_REMOTE_QUERY_FAILED', err);
   }
 });
 
@@ -126,7 +151,7 @@ router.post('/api/gpu/query', async (req, res) => {
     const summary = gpu.getGPUSummary(devices);
     res.json({ devices, summary });
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, 'GPU 查询失败', 'GPU_QUERY_FAILED', err);
   }
 });
 
@@ -146,7 +171,7 @@ router.post('/api/gpu/configs', (req, res) => {
     gpu.saveGPUConfigs(merged);
     res.json({ ok: true, configs: gpu.maskGpuConfigs(merged) });
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '保存 GPU 配置失败', 'GPU_CONFIG_SAVE_FAILED', err);
   }
 });
 

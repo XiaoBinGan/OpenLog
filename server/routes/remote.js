@@ -21,6 +21,37 @@ import {
 import { isDemoMode, DEMO_DISABLED } from '../demo/mode.js';
 import * as demoFixtures from '../demo/fixtures.js';
 
+// ─── 5xx 统一错误契约（v1.7.2 全局错误中间件的补齐）────────────────────────
+//
+// 全局错误中间件只兜「未捕获」的异常；路由内自己 catch 的点位原本是
+// `res.status(500).json({ error: errorMessage(err) })` —— 英文底层信息直接进
+// `error`、且没有 `code`，客户端无法按错误类型分支。这里统一成：
+//
+//   { error: '<中文业务描述>', code: 'REMOTE_<WHAT>', detail?: '<底层摘要>' }
+//
+// 约定：`error` 只写「哪个操作失败了」（中文、无堆栈、无 SQL）；
+// `code` 大写下划线、本文件前缀 `REMOTE_`；`detail` 是 errorMessage() 的简短摘要，
+// 最多 DETAIL_MAX_LEN 字，**绝不放 err.stack**。状态码与原实现保持一致。
+const DETAIL_MAX_LEN = 200;
+
+/** 把任意抛出物（或已有字符串）收敛成一行摘要，≤200 字；无内容时返回 undefined */
+export function errorDetail(value) {
+  const text = String(
+    typeof value === 'string' ? value : errorMessage(value),
+  ).replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!text) return undefined;
+  return text.length > DETAIL_MAX_LEN ? `${text.slice(0, DETAIL_MAX_LEN - 1)}…` : text;
+}
+
+/** 5xx 响应体：{ error, code, detail? } —— detail 为空时不出现在响应里 */
+function fail(res, status, error, code, value) {
+  const body = { error, code };
+  // 只有真的带了底层抛出物时才写 detail —— 纯状态类 5xx（如 503 采集器未启动）不编造原因。
+  const detail = value === undefined ? undefined : errorDetail(value);
+  if (detail) body.detail = detail;
+  return res.status(status).json(body);
+}
+
 // ─── 远程服务器入参校验（P2-5）────────────────────────────────────────────
 //
 // 243 的实测：`POST /api/remote/servers` 传 `{}` 会 200 并落盘一条 name 为空、
@@ -255,7 +286,7 @@ router.get('/api/remote/servers/stats', async (req, res) => {
     return res.json(demoJson(snap));
   }
   try {
-    if (!statsScheduler) return res.status(503).json({ error: '状态采集器未启动' });
+    if (!statsScheduler) return fail(res, 503, '远程状态采集器未启动', 'REMOTE_STATS_SCHEDULER_UNAVAILABLE');
     const ids = req.query.ids ? String(req.query.ids).split(',').filter(Boolean) : null;
     if (req.query.refresh === '1' || ids) {
       // 指定机器或显式要求刷新：按需补采（限并发），再返回快照
@@ -283,7 +314,7 @@ router.get('/api/remote/servers/stats', async (req, res) => {
     }
     res.json(snap);
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '获取远程服务器状态快照失败', 'REMOTE_STATS_SNAPSHOT_FAILED', err);
   }
 });
 
@@ -295,7 +326,7 @@ router.get('/api/remote/servers', (req, res) => {
     const servers = remote.getServers();
     res.json({ servers });
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '获取远程服务器列表失败', 'REMOTE_SERVERS_LIST_FAILED', err);
   }
 });
 
@@ -347,7 +378,7 @@ router.delete('/api/remote/servers/:id', (req, res) => {
     }
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '删除远程服务器失败', 'REMOTE_SERVER_DELETE_FAILED', err);
   }
 });
 
@@ -466,7 +497,7 @@ router.post('/api/remote/servers/:id/disconnect', async (req, res) => {
     await remote.disconnectServer(req.params.id);
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '断开远程服务器连接失败', 'REMOTE_DISCONNECT_FAILED', err);
   }
 });
 
@@ -534,7 +565,7 @@ router.post('/api/remote/import', async (req, res) => {
 
     res.json({ success: true, imported, skipped, errors });
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '导入远程服务器配置失败', 'REMOTE_IMPORT_FAILED', err);
   }
 });
 
@@ -552,7 +583,7 @@ router.get('/api/remote/export', async (req, res) => {
     });
     res.json({ servers });
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '导出远程服务器配置失败', 'REMOTE_EXPORT_FAILED', err);
   }
 });
 
@@ -570,7 +601,7 @@ router.get('/api/remote/servers/:id/files', async (req, res) => {
     const result = await remote.listRemoteFiles(req.params.id, subPath);
     res.json(result);
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '列出远程目录失败', 'REMOTE_LIST_FILES_FAILED', err);
   }
 });
 
@@ -601,7 +632,7 @@ router.get('/api/remote/servers/:id/logs', async (req, res) => {
     });
     res.json(result);
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '读取远程日志失败', 'REMOTE_READ_LOG_FAILED', err);
   }
 });
 
@@ -635,7 +666,7 @@ router.get('/api/remote/servers/:id/search', async (req, res) => {
     });
     res.json(result);
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '搜索远程日志失败', 'REMOTE_SEARCH_LOGS_FAILED', err);
   }
 });
 
@@ -655,7 +686,7 @@ router.get('/api/remote/servers/:id/file/read', async (req, res) => {
     if (result.error) return res.status(400).json(result);
     res.json(result);
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '读取远程文件失败', 'REMOTE_READ_FILE_FAILED', err);
   }
 });
 
@@ -669,7 +700,7 @@ router.post('/api/remote/servers/:id/file/write', async (req, res) => {
     if (result.error) return res.status(400).json(result);
     res.json(result);
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '写入远程文件失败', 'REMOTE_WRITE_FILE_FAILED', err);
   }
 });
 
@@ -689,7 +720,7 @@ router.post('/api/remote/servers/:id/file/op', async (req, res) => {
     if (result.error) return res.status(400).json(result);
     res.json(result);
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '远程文件操作失败', 'REMOTE_FILE_OP_FAILED', err);
   }
 });
 
@@ -701,10 +732,10 @@ router.post('/api/remote/servers/:id/file/upload', async (req, res) => {
     if (!remotePath || !base64Content) return res.status(400).json({ error: '缺少参数' });
     const buffer = Buffer.from(base64Content, 'base64');
     const result = await remote.uploadRemoteFile(req.params.id, buffer, remotePath, name);
-    if (result.error) return res.status(500).json(result);
+    if (result.error) return fail(res, 500, '上传远程文件失败', 'REMOTE_UPLOAD_FAILED', result.error);
     res.json(result);
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '上传远程文件失败', 'REMOTE_UPLOAD_EXCEPTION', err);
   }
 });
 
@@ -717,10 +748,10 @@ router.post('/api/remote/servers/:id/file/upload/init', async (req, res) => {
     const { path: remotePath, fileSize } = req.body;
     if (!remotePath || !fileSize) return res.status(400).json({ error: '缺少参数' });
     const result = await remote.initChunkedUpload(req.params.id, remotePath, fileSize);
-    if (result.error) return res.status(500).json(result);
+    if (result.error) return fail(res, 500, '初始化分片上传失败', 'REMOTE_UPLOAD_INIT_FAILED', result.error);
     res.json(result);
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '初始化分片上传失败', 'REMOTE_UPLOAD_INIT_EXCEPTION', err);
   }
 });
 
@@ -731,10 +762,10 @@ router.post('/api/remote/servers/:id/file/upload/chunk', async (req, res) => {
     const { uploadId, chunkIndex, data: base64Data } = req.body;
     if (!uploadId || chunkIndex === undefined || !base64Data) return res.status(400).json({ error: '缺少参数' });
     const result = await remote.uploadChunk(req.params.id, uploadId, chunkIndex, base64Data);
-    if (result.error) return res.status(500).json(result);
+    if (result.error) return fail(res, 500, '上传分片失败', 'REMOTE_UPLOAD_CHUNK_FAILED', result.error);
     res.json(result);
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '上传分片失败', 'REMOTE_UPLOAD_CHUNK_EXCEPTION', err);
   }
 });
 
@@ -747,12 +778,12 @@ router.post('/api/remote/servers/:id/file/upload/complete', async (req, res) => 
     const result = await remote.completeChunkedUpload(req.params.id, uploadId, totalChunks);
     if (result.error) {
       console.error('[upload/complete]', result.error);
-      return res.status(500).json(result);
+      return fail(res, 500, '合并分片失败', 'REMOTE_UPLOAD_COMPLETE_FAILED', result.error);
     }
     res.json(result);
   } catch (err) {
     console.error('[upload/complete] uncaught:', errorMessage(err));
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '合并分片失败', 'REMOTE_UPLOAD_COMPLETE_EXCEPTION', err);
   }
 });
 
@@ -764,7 +795,7 @@ router.post('/api/remote/servers/:id/file/upload/cancel', async (req, res) => {
     await remote.cancelChunkedUpload(req.params.id, uploadId);
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '取消分片上传失败', 'REMOTE_UPLOAD_CANCEL_FAILED', err);
   }
 });
 
@@ -785,7 +816,7 @@ router.get('/api/remote/servers/:id/stats', async (req, res) => {
     if (err.message === '服务器未连接') {
       res.json({ offline: true });
     } else {
-      res.status(500).json({ error: errorMessage(err) });
+      fail(res, 500, '获取远程服务器系统状态失败', 'REMOTE_STATS_FAILED', err);
     }
   }
 });
@@ -830,7 +861,7 @@ router.post('/api/remote/servers/:id/exec', async (req, res) => {
     const result = await remote.execRemoteCommand(req.params.id, command);
     res.json(result);
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '远程命令执行失败', 'REMOTE_EXEC_FAILED', err);
   }
 });
 
@@ -854,7 +885,11 @@ router.post('/api/remote/servers/:id/shell', async (req, res) => {
     const result = await remote.execShellCommand(req.params.id, command, timeout);
     res.json({ success: true, ...result });
   } catch (err) {
-    res.status(500).json({ success: false, error: errorMessage(err) });
+    // success:false 保留：前端按它判断「没执行成功」，与错误契约并存。
+    const body = { success: false, error: '远程 shell 命令执行失败', code: 'REMOTE_SHELL_FAILED' };
+    const detail = errorDetail(err);
+    if (detail) body.detail = detail;
+    res.status(500).json(body);
   }
 });
 
@@ -943,7 +978,8 @@ router.post('/api/remote/:id/aishell', async (req, res) => {
       if (jsonMatch) {
         parsed = JSON.parse(jsonMatch[0]);
       } else {
-        return res.status(500).json({ error: 'AI 返回格式错误，请重试', raw: llmOutput });
+        // raw 保留：排障要看模型到底回了什么；error 只放中文业务描述。
+        return res.status(500).json({ error: 'AI 返回格式错误，请重试', code: 'REMOTE_AI_SHELL_PARSE_FAILED', detail: errorDetail(llmOutput), raw: llmOutput });
       }
     }
 
@@ -976,7 +1012,7 @@ router.post('/api/remote/:id/aishell', async (req, res) => {
     });
 
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, 'AI Shell 请求失败', 'REMOTE_AI_SHELL_FAILED', err);
   }
 });
   return router;

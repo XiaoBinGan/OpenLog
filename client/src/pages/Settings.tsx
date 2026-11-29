@@ -147,6 +147,10 @@ export default function Settings() {
           containerPatrolLevels: settings.containerPatrolLevels,
           containerLogWatchEnabled: settings.containerLogWatchEnabled,
           containerLogWatchInterval: settings.containerLogWatchInterval,
+          // 弹窗级别与入流级别是两个独立配置：不在这里下发的话，
+          // 用户在界面上改了也会被服务端保持旧值（静默不生效）。
+          containerLogWatchLevels: settings.containerLogWatchLevels,
+          containerLogStreamLevels: settings.containerLogStreamLevels,
           // 助手上下文：没在这里改过的话不传，避免用默认值覆盖用户在助手齿轮里的全局设置
           ...(settings.assistantContext ? { assistantContext: settings.assistantContext } : {}),
       });
@@ -226,6 +230,8 @@ export default function Settings() {
           containerPatrolEnabled={settings.containerPatrolEnabled}
           containerPatrolInterval={settings.containerPatrolInterval}
           containerPatrolLevels={settings.containerPatrolLevels}
+          containerLogWatchLevels={settings.containerLogWatchLevels}
+          containerLogStreamLevels={settings.containerLogStreamLevels}
           containerHealthStaleHours={settings.containerHealthStaleHours}
           containerHealthIgnoreUnobserved={settings.containerHealthIgnoreUnobserved}
           onPatch={patchSettings}

@@ -156,6 +156,113 @@ function DraggablePanel({
   );
 }
 
+// ─── 远程 stats payload（P3-5 后半）────────────────────────────────────────
+//
+// 远程设备以前也是两份采样：顶栏打 `/api/remote/servers/:id/stats`，本页远程分支
+// 再打一次 —— 于是「远程设备」同屏上同样是两个数（和本机改造前一模一样的问题）。
+//
+// 现在顶栏是唯一生产者：远程响应用 `deviceKey: 'remote:<id>'` 发布到同一个
+// `utils/monitorSnapshot`，本页只消费。百分比直接取快照里的 cpu/memory/disk
+// （顶栏解析后发布的规范值），payload 只用来摊平「分区明细 / 网络 / GPU」。
+//
+// 为什么 payload 是 unknown：远程接口历史上输出过结构化与字符串两种格式
+// （cpu: 0.12 | "0.1" | {load}），和 `MonitorStatsResponse` 并不是同一个类型；
+// 为了不改共享 store 的导出签名，这里由消费方自己解析。
+
+interface RemoteStatsPayload {
+  offline?: boolean;
+  cpu?: number | string | { load?: number; cores?: number[] };
+  memory?: number | string | { used?: number; total?: number; free?: number };
+  disk?: number | string | { name?: string; used?: number; total?: number; usePercent?: number }[];
+  network?: { iface?: string; rx?: number | null; tx?: number | null }[];
+  gpus?: MonitorStats['gpus'];
+}
+
+/**
+ * 把远程 stats 的原始响应摊平成 MonitorStats（规则与顶栏一致：
+ * 新格式取字段，旧字符串格式用同样的正则抠数字）。
+ * 拿不到任何结构（payload 为空 / 不是对象）时返回 null —— 卡片据此显示「—」。
+ */
+function parseRemoteStatsPayload(payload: unknown): MonitorStats | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const raw = payload as RemoteStatsPayload;
+  if (raw.offline) return null;
+
+  const stats: MonitorStats = {
+    cpu: { load: 0, cores: [] },
+    memory: { used: 0, total: 1, free: 0 },
+    disk: [],
+    network: [],
+    processes: [],
+  };
+
+  // CPU —— 新格式 {load, cores} / 旧格式 "0.1"
+  if (raw.cpu && typeof raw.cpu === 'object') {
+    stats.cpu.load = raw.cpu.load ?? 0;
+    stats.cpu.cores = Array.isArray(raw.cpu.cores) ? raw.cpu.cores : [];
+  } else if (raw.cpu != null) {
+    stats.cpu.load = parseFloat(String(raw.cpu).match(/([\d.]+)/)?.[1] ?? '0') || 0;
+  }
+
+  // 内存 —— 新格式 {used,total,free} / 旧格式 "12950.0/128568.0 MB (10.1%)"
+  if (raw.memory && typeof raw.memory === 'object') {
+    stats.memory = {
+      used: raw.memory.used ?? 0,
+      total: raw.memory.total ?? 1,
+      free: raw.memory.free ?? 0,
+    };
+  } else if (raw.memory != null) {
+    const match = String(raw.memory).match(/\(([\d.]+)%\)/);
+    const pct = match ? parseFloat(match[1]) : 0;
+    // 旧格式只有百分比：折算成 used/total 让下游的比值口径统一
+    stats.memory = { used: pct, total: 100, free: 100 - pct };
+  }
+
+  // 磁盘 —— 新格式 [{name,used,total,usePercent}] / 旧格式 "388G/1.8T (23%)"（无分区明细）
+  if (Array.isArray(raw.disk)) {
+    stats.disk = raw.disk.map((d) => ({
+      name: d?.name ?? '/',
+      used: d?.used ?? 0,
+      total: d?.total ?? 1,
+      usePercent: d?.usePercent ?? 0,
+    }));
+  }
+
+  // 网络（服务端给的是速率，首次采样可能为 null）
+  if (Array.isArray(raw.network)) {
+    stats.network = raw.network.map((n) => ({
+      iface: n?.iface ?? '',
+      rx: (n?.rx ?? 0) as number,
+      tx: (n?.tx ?? 0) as number,
+    }));
+  }
+
+  // GPU（API 扩展字段）
+  if (Array.isArray(raw.gpus)) {
+    stats.gpus = raw.gpus;
+  }
+
+  return stats;
+}
+
+/**
+ * 远程设备没有实时 WebSocket，曲线用模拟历史 —— 但**基线必须来自这次采样**，
+ * 不能是「本页自己再请求一次」的结果，否则一次渲染里出现两套数。
+ */
+function buildRemoteMockHistory(
+  snapshot: { cpu: number; memory: number; disk: number; network: number },
+): MonitorHistory[] {
+  const now = Date.now();
+  return Array.from({ length: 30 }, (_, i) => ({
+    id: i,
+    timestamp: new Date(now - (29 - i) * 5000).toISOString(),
+    cpu: snapshot.cpu * (0.8 + Math.random() * 0.4),
+    memory: snapshot.memory * (0.9 + Math.random() * 0.2),
+    disk: snapshot.disk,
+    network: snapshot.network,
+  }));
+}
+
 // ─── Main Dashboard component ─────────────────────────────────────────────
 
 export default function Dashboard() {
@@ -257,75 +364,11 @@ export default function Dashboard() {
           setHistory(historyData);
           setRecentLogs(logsData.logs || []);
         } else {
-          // 远程已连接，走 stats API
-          const [statsData] = await Promise.all([
-            apiFetch<MonitorStats>(`/api/remote/servers/${selectedDevice.id}/stats`)
-          ]);
-          
-          // 解析远程统计数据为统一格式
-          const remoteStats: MonitorStats & { gpus?: { index: number; name: string; util: number; memUsed: number; memTotal: number; temp: number }[] } = {
-            cpu: { load: 0, cores: [] },
-            memory: { used: 0, total: 1, free: 0 },
-            disk: [],
-            network: [],
-            processes: []
-          };
-
-          // CPU
-          if (typeof statsData.cpu === 'object' && statsData.cpu) {
-            remoteStats.cpu.load = statsData.cpu.load ?? 0;
-            remoteStats.cpu.cores = Array.isArray(statsData.cpu.cores) ? statsData.cpu.cores : [];
-          }
-
-          // 内存
-          if (typeof statsData.memory === 'object' && statsData.memory) {
-            remoteStats.memory = {
-              used: statsData.memory.used ?? 0,
-              total: statsData.memory.total ?? 1,
-              free: statsData.memory.free ?? 0
-            };
-          }
-
-          // 磁盘
-          if (Array.isArray(statsData.disk)) {
-            remoteStats.disk = statsData.disk.map((d: any) => ({
-              name: d.name ?? '/',
-              used: d.used ?? 0,
-              total: d.total ?? 1,
-              usePercent: d.usePercent ?? 0
-            }));
-          }
-
-          // 网络
-          if (Array.isArray(statsData.network)) {
-            remoteStats.network = statsData.network;
-          }
-
-          // GPU（API 扩展字段）
-          if (Array.isArray(statsData.gpus)) {
-            remoteStats.gpus = statsData.gpus;
-          }
-          
-          setStats(remoteStats);
-          
-          // 远程设备没有实时 WebSocket，创建模拟历史数据
-          const now = Date.now();
-          // 服务端现在给的是**速率**，首次采样为 null（没有基线）。图表只能画数值，
-          // 这里把 null 当 0 是刻意的；文案侧（下面的卡片）才显示「—」。
-          const remoteNetworkBps = Array.isArray(statsData.network) && statsData.network[0]
-            ? (statsData.network[0].rx ?? 0) + (statsData.network[0].tx ?? 0)
-            : 0;
-          const mockHistory: MonitorHistory[] = Array.from({ length: 30 }, (_, i) => ({
-            id: i,
-            timestamp: new Date(now - (29 - i) * 5000).toISOString(),
-            cpu: remoteStats.cpu.load * (0.8 + Math.random() * 0.4),
-            memory: (remoteStats.memory.used / remoteStats.memory.total) * 100 * (0.9 + Math.random() * 0.2),
-            disk: remoteStats.disk.length > 0 ? summarizeDisks(remoteStats.disk).percent : 0,
-            network: remoteNetworkBps
-          }));
-          setHistory(mockHistory);
-          
-          // 加载远程日志
+          // P3-5（后半）：远程 stats **不在这里请求**。
+          // 顶栏（GlobalStatusBar）已经轮询 `/api/remote/servers/:id/stats` 并把解析结果
+          // 发布到共享快照（deviceKey = `remote:<id>`），本页只消费同一份，
+          // 于是「远程顶栏 CPU」和「远程卡片 CPU」永远来自同一次采样。
+          // 这里只拉远程日志（stats + 日志原本是 2 个请求，现在只剩日志）。
           try {
             const remoteServer = selectedDevice as RemoteServer;
             const filesData = await apiFetch<{ files?: { isLog?: boolean; path: string }[] }>(
@@ -380,26 +423,60 @@ export default function Dashboard() {
   }, [selectedDevice.id, isRemote]);
 
   /**
-   * P3-5：消费顶栏发布的监控快照（本机）。
+   * P3-5：消费顶栏发布的监控快照 —— 本机与远程都走同一条路。
    *
    * 快照对象每次采样都是新的（sampledAt 一起变），所以这里每 5s 跟着更新一次，
    * 节奏与改造前「自己每 5s 请求一次」完全一致 —— 只是数据源从「本页的请求」
    * 换成了「顶栏的请求」，于是卡片和顶栏永远来自同一次采样。
    *
-   * deviceKey 不匹配时不写：刚切设备的瞬间快照还是上一台的，
-   * 宁可短暂显示 loading，也不显示别的机器的 CPU。
+   * deviceKey 不匹配时不写（并且主动清空）：刚切设备的瞬间快照还是上一台的，
+   * 宁可短暂显示「—」，也不显示别的机器的 CPU。
    */
   useEffect(() => {
-    if (isRemote) return;
-    if (monitorSnapshot.deviceKey !== sharedDeviceKey) return;
-    if (monitorSnapshot.sampledAt === 0) return;
-    // 顶栏发布的是 /api/monitor/stats 的原始响应；卡片侧所有字段都做了空值兜底
+    if (monitorSnapshot.deviceKey !== sharedDeviceKey || monitorSnapshot.sampledAt === 0) {
+      // 切设备瞬间 / 首次采样未到：清空，卡片渲染「—」（不是 0%）
+      setStats(null);
+      return;
+    }
+
+    if (isRemote) {
+      // payload 是顶栏原样透传的远程响应，这里只取「分区明细 / 网络 / GPU」；
+      // 百分比一律用快照里的规范值（见下面 sharedCpu 等）。
+      const parsed = parseRemoteStatsPayload(monitorSnapshot.payload);
+      setStats(parsed);
+      if (parsed) {
+        // 远程没有实时 WebSocket，曲线仍是模拟历史 —— 但基线来自这次采样，
+        // 不再是「本页再请求一次」的另一个数。
+        const firstNet = parsed.network[0];
+        setHistory(buildRemoteMockHistory({
+          cpu: monitorSnapshot.cpu,
+          memory: monitorSnapshot.memory,
+          disk: monitorSnapshot.disk,
+          network: firstNet ? (firstNet.rx ?? 0) + (firstNet.tx ?? 0) : 0,
+        }));
+      }
+      return;
+    }
+
+    // 本机：顶栏发布的是 /api/monitor/stats 的原始响应；卡片侧所有字段都做了空值兜底
     setStats(monitorSnapshot.payload as MonitorStats | null);
   }, [monitorSnapshot, isRemote, sharedDeviceKey]);
 
-  const formatPercent = (val: number | undefined | null) => {
-    if (val === undefined || val === null || isNaN(val)) return '0.0';
-    return val.toFixed(1);
+  // 同一份快照 → 同一组数字（本机/远程都一样）。
+  // 快照不是当前设备的 / 还没采到 → null → 卡片显示「—」，绝不显示 0.0%。
+  const sharedSnapshotLive =
+    monitorSnapshot.deviceKey === sharedDeviceKey && monitorSnapshot.sampledAt > 0;
+  const sharedCpu: number | null = sharedSnapshotLive ? monitorSnapshot.cpu : null;
+  const sharedMemory: number | null = sharedSnapshotLive ? monitorSnapshot.memory : null;
+  const sharedDisk: number | null = sharedSnapshotLive ? monitorSnapshot.disk : null;
+
+  /**
+   * 百分比文案：没有采样就是「—」。
+   * 以前这里把 null 兜成 0.0% —— 加载中会看起来「一切正常」，这是最坏的默认值。
+   */
+  const percentText = (val: number | null | undefined) => {
+    if (val === null || val === undefined || !Number.isFinite(val)) return '—';
+    return `${val.toFixed(1)}%`;
   };
 
   /**
@@ -444,86 +521,93 @@ export default function Dashboard() {
       case 'stats-cards':
         return (
           <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-            {/* CPU —— P3-5：本机走共享快照（stats 由顶栏发布的 payload 填充），
-                所以这里的百分比与顶栏 CPU 是同一个 sampledAt 的同一个数 */}
+            {/* CPU —— P3-5（前后半）：本机与远程都读共享快照的 cpu，
+                与顶栏 CPU 是同一个对象 / 同一个 sampledAt；无采样时显示「—」 */}
             <div className="glass rounded-xl p-4" data-testid="dashboard-cpu"
-              data-sampled-at={!isRemote && monitorSnapshot.sampledAt ? monitorSnapshot.sampledAt : undefined}>
+              data-sampled-at={sharedSnapshotLive ? monitorSnapshot.sampledAt : undefined}>
               <div className="flex items-center justify-between mb-2">
                 <Cpu className="w-5 h-5 text-accent-500" />
                 <span className="text-xs text-dark-400">CPU</span>
               </div>
               <div className="text-2xl font-bold">
-                {formatPercent(stats?.cpu?.load)}%
+                {percentText(sharedCpu)}
               </div>
               <div className="mt-2 h-1 bg-dark-800 rounded-full overflow-hidden">
                 <div 
                   className={`h-full transition-all duration-500 ${
-                    (stats?.cpu?.load ?? 0) > 80 ? 'bg-red-500' : 
-                    (stats?.cpu?.load ?? 0) > 50 ? 'bg-yellow-500' : 
+                    (sharedCpu ?? 0) > 80 ? 'bg-red-500' : 
+                    (sharedCpu ?? 0) > 50 ? 'bg-yellow-500' : 
                     'bg-gradient-to-r from-accent-500 to-accent-400'
                   }`}
-                  style={{ width: `${stats?.cpu?.load ?? 0}%` }}
+                  style={{ width: `${Math.min(sharedCpu ?? 0, 100)}%` }}
                 />
               </div>
             </div>
 
-            {/* Memory */}
-            <div className="glass rounded-xl p-4">
+            {/* Memory —— 同样是快照的 memory（远程不再由本页自己解析算第二遍） */}
+            <div className="glass rounded-xl p-4" data-testid="dashboard-memory"
+              data-sampled-at={sharedSnapshotLive ? monitorSnapshot.sampledAt : undefined}>
               <div className="flex items-center justify-between mb-2">
                 <Activity className="w-5 h-5 text-purple-500" />
                 <span className="text-xs text-dark-400">内存</span>
               </div>
               <div className="text-2xl font-bold">
-                {formatPercent(stats?.memory ? (stats.memory.used / (stats.memory.total || 1)) * 100 : null)}%
+                {percentText(sharedMemory)}
               </div>
               <div className="mt-2 h-1 bg-dark-800 rounded-full overflow-hidden">
                 <div 
                   className={`h-full transition-all duration-500 ${
-                    (stats?.memory ? (stats.memory.used / (stats.memory.total || 1)) * 100 : 0) > 80 ? 'bg-red-500' : 
-                    (stats?.memory ? (stats.memory.used / (stats.memory.total || 1)) * 100 : 0) > 50 ? 'bg-yellow-500' : 
+                    (sharedMemory ?? 0) > 80 ? 'bg-red-500' : 
+                    (sharedMemory ?? 0) > 50 ? 'bg-yellow-500' : 
                     'bg-gradient-to-r from-purple-500 to-purple-400'
                   }`}
-                  style={{ width: `${stats?.memory ? (stats.memory.used / (stats.memory.total || 1)) * 100 : 0}%` }}
+                  style={{ width: `${Math.min(sharedMemory ?? 0, 100)}%` }}
                 />
               </div>
             </div>
 
-            {/* Disk —— 先去重再统计：容器/APFS 会把同一块盘重复列成多条，
-                直接按条数求平均或求和都会算出 >100% 的值 */}
+            {/* Disk —— 百分比取快照（顶栏已按 summarizeDisks / 旧格式正则算好），
+                分区明细仍来自 payload；先去重再统计：容器/APFS 会把同一块盘
+                重复列成多条，直接求和会算出 >100% 的值 */}
             {(() => {
               const summary = summarizeDisks(stats?.disk);
-              const tone = summary.percent > 90
+              const tone = (sharedDisk ?? 0) > 90
                 ? 'bg-red-500'
-                : summary.percent > 70
+                : (sharedDisk ?? 0) > 70
                   ? 'bg-yellow-500'
                   : 'bg-gradient-to-r from-orange-500 to-orange-400';
               return (
-                <div className="glass rounded-xl p-4">
+                <div className="glass rounded-xl p-4" data-testid="dashboard-disk"
+                  data-sampled-at={sharedSnapshotLive ? monitorSnapshot.sampledAt : undefined}>
                   <div className="flex items-center justify-between mb-2">
                     <HardDrive className="w-5 h-5 text-orange-500" />
                     <span className="text-xs text-dark-400">磁盘</span>
                   </div>
-                  {summary.disks.length > 0 ? (
-                    <>
-                      <div className="text-2xl font-bold">{summary.percent.toFixed(1)}%</div>
-                      <div
-                        className="text-xs text-dark-500 mt-0.5 truncate"
-                        title={summary.disks.map(d => `${d.name} ${(d.usePercent ?? 0).toFixed(1)}%`).join(' / ')}
-                      >
-                        {summary.disks.map(d => `${d.name} ${Math.round(d.usePercent ?? 0)}%`).join(' / ')}
-                      </div>
-                      <div className="mt-2 h-1.5 bg-dark-800 rounded-full overflow-hidden">
-                        <div
-                          className={`h-full transition-all duration-500 ${tone}`}
-                          style={{ width: `${Math.min(summary.percent, 100)}%` }}
-                        />
-                      </div>
-                      <div className="text-xs text-dark-400 mt-1">
-                        已用 {formatBytes(summary.used)} / {formatBytes(summary.total)} · {summary.disks.length} 个分区
-                      </div>
-                    </>
+                  {sharedDisk === null ? (
+                    <div className="text-2xl font-bold">—</div>
                   ) : (
-                    <div className="text-2xl font-bold">-</div>
+                    <>
+                      <div className="text-2xl font-bold">{sharedDisk.toFixed(1)}%</div>
+                      {summary.disks.length > 0 && (
+                        <>
+                          <div
+                            className="text-xs text-dark-500 mt-0.5 truncate"
+                            title={summary.disks.map(d => `${d.name} ${(d.usePercent ?? 0).toFixed(1)}%`).join(' / ')}
+                          >
+                            {summary.disks.map(d => `${d.name} ${Math.round(d.usePercent ?? 0)}%`).join(' / ')}
+                          </div>
+                          <div className="mt-2 h-1.5 bg-dark-800 rounded-full overflow-hidden">
+                            <div
+                              className={`h-full transition-all duration-500 ${tone}`}
+                              style={{ width: `${Math.min(sharedDisk, 100)}%` }}
+                            />
+                          </div>
+                          <div className="text-xs text-dark-400 mt-1">
+                            已用 {formatBytes(summary.used)} / {formatBytes(summary.total)} · {summary.disks.length} 个分区
+                          </div>
+                        </>
+                      )}
+                    </>
                   )}
                 </div>
               );

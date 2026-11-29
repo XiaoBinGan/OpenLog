@@ -238,7 +238,10 @@ describe('GET /api/monitor/stats —— HTTP 层', () => {
     try {
       const fail = await fetch(`${base}/api/monitor/stats`);
       expect(fail.status).toBe(500);
-      expect((await fail.json()).error).toContain('si 崩了');
+      // v1.7.2 错误契约：error 是中文业务描述，底层原因挪到 detail
+      const failBody = await fail.json();
+      expect(failBody).toMatchObject({ code: 'MONITOR_STATS_FAILED' });
+      expect(String(failBody.detail)).toContain('si 崩了');
 
       // 退避窗口内不重复采集
       await fetch(`${base}/api/monitor/stats`);

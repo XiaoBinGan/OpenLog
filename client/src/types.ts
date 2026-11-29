@@ -214,6 +214,10 @@ export interface Settings {
   containerPatrolLevels?: string[];
   containerLogWatchEnabled?: boolean;
   containerLogWatchInterval?: number;
+  /** 容器日志**弹窗**级别（toast）。与下面的入流级别是两个独立配置。 */
+  containerLogWatchLevels?: string[];
+  /** 容器日志**入流**级别（写进日志页）。默认 ERROR/FATAL/WARN。 */
+  containerLogStreamLevels?: string[];
   /**
    * Kubernetes 集群（kubeconfig 原文持久化，敏感：读取时默认打码）。
    *

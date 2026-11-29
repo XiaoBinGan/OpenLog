@@ -108,7 +108,10 @@ describe('GET /api/monitor/stats', () => {
       const r = await fetch(`${base}/api/monitor/stats`);
       expect(r.status).toBe(500);
       const b = await r.json();
-      expect(b.error).toContain('mem boom');
+      // v1.7.2 错误契约：error 是中文业务描述，底层原因进 detail（code 由
+      // error-contract-infra.test.js 锁死；这里只保住「原因没被吞掉」这个断言）
+      expect(b).toMatchObject({ code: 'MONITOR_STATS_FAILED' });
+      expect(String(b.detail)).toContain('mem boom');
     } finally { await close(); }
   });
 

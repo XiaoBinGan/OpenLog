@@ -767,7 +767,9 @@ export default function InfraPanel({ demo: demoProp, initialServiceId }: InfraPa
                   data-testid="infra-rollback-error"
                   className="mb-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-1.5 text-[11px] text-red-300 break-words"
                 >
-                  回滚失败：{rollbackError}
+                  {/* 同上：服务端 error 已含业务描述（「回滚失败」「没有第 N 新的快照可回滚」），
+                      不再由前端拼前缀，避免「回滚失败：回滚失败」。 */}
+                  {rollbackError}
                 </p>
               )}
 

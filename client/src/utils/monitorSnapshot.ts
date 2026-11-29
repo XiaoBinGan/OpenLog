@@ -36,8 +36,13 @@ export interface MonitorSnapshot {
   cpu: number;
   memory: number;
   disk: number;
-  /** 本机 /api/monitor/stats 的原始响应：仪表盘卡片要用 used/total、分区明细、gpus */
-  payload: MonitorStatsResponse | null;
+  /**
+   * 原始响应。本机是 `/api/monitor/stats`，远程是 `/api/remote/servers/:id/stats` ——
+   * 两者形状不同（远程历史上还输出过字符串字段），所以这里是 `unknown`：
+   * 发布方原样放，消费方自己解析（`parseRemoteStatsPayload` / 本机直接用）。
+   * 之前写死成 `MonitorStatsResponse` 只能靠 `as unknown as` 强转，等于把风险推到运行时。
+   */
+  payload: unknown;
 }
 
 const EMPTY_SNAPSHOT: MonitorSnapshot = {

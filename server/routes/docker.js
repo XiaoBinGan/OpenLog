@@ -32,6 +32,34 @@ import { createShortCache, cached } from '../short-cache.js';
 import { isDemoMode, DEMO_DISABLED } from '../demo/mode.js';
 import * as demoFixtures from '../demo/fixtures.js';
 
+// ─── 统一 5xx 错误体 ──────────────────────────────────────────
+// 契约：{ error: <中文业务描述>, code: 'DOCKER_<WHAT>', detail?: '<摘要>' }
+//   · error   —— 人能看懂的中文，前端可直接展示，不再是一段英文异常
+//   · code    —— 稳定机器码，前端/脚本据此分支，而不是去匹配中文文案
+//   · detail  —— errorMessage(err) 的摘要：压平换行、剔掉 stack 行、夹到 200 字内
+// 状态码与业务逻辑一律不变，成功响应形状不动。
+const DOCKER_DETAIL_MAX = 200;
+
+/** errorMessage(err) → 单行、无 stack、≤200 字的摘要；无内容时返回 undefined。 */
+function errorDetail(err) {
+  const flat = String(errorMessage(err) ?? '')
+    .split('\n')
+    .filter((line) => !/^\s*at\s/.test(line) && !line.includes('node:internal'))
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!flat) return undefined;
+  return flat.length > DOCKER_DETAIL_MAX ? `${flat.slice(0, DOCKER_DETAIL_MAX - 1)}…` : flat;
+}
+
+/** 统一的 5xx 应答。detail 为空时整个字段省略，避免前端渲染出空提示。 */
+function fail(res, status, error, code, err) {
+  const body = { error, code };
+  const detail = errorDetail(err);
+  if (detail) body.detail = detail;
+  return res.status(status).json(body);
+}
+
 // ─── 演示模式（OPENLOG_DEMO=1）────────────────────────────────────────
 // 数据只来自 server/demo/fixtures.js。这里用命名空间导入 + 运行时取函数：
 // 某个导出缺失时只是对应端点拿不到数据，不会在 ESM 链接阶段把整条路由带崩。
@@ -170,7 +198,7 @@ router.post('/api/docker/:sourceId/:containerId/exec', async (req, res) => {
     const { output } = await docker.execInContainer(sourceId, containerId, command, config);
     res.json({ output });
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '容器内命令执行失败', 'DOCKER_EXEC_FAILED', err);
   }
 });
 // Docker 容器操作（stop/start/restart/remove）
@@ -193,7 +221,7 @@ router.post('/api/docker/:sourceId/:containerId/:op', async (req, res) => {
     containersCache.invalidate('containers');
     res.json(result);
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '容器操作失败', 'DOCKER_OPERATION_FAILED', err);
   }
 });
 
@@ -237,7 +265,7 @@ router.get('/api/docker/containers', async (req, res) => {
 
     res.json(payload);
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '获取容器列表失败', 'DOCKER_LIST_FAILED', err);
   }
 });
 
@@ -262,7 +290,7 @@ router.get('/api/docker/containers/:sourceId/:containerId', async (req, res) => 
     const container = await client.getContainer(containerId).inspect();
     res.json(container);
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '获取容器详情失败', 'DOCKER_INSPECT_FAILED', err);
   }
 });
 
@@ -288,7 +316,7 @@ router.get('/api/docker/containers/:sourceId/:containerId/logs', async (req, res
     });
     res.json({ logs, containerId, sourceId });
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '读取容器日志失败', 'DOCKER_LOGS_FAILED', err);
   }
 });
 
@@ -325,7 +353,7 @@ router.post('/api/docker/logs/batch', async (req, res) => {
 
     res.json({ results });
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '批量读取容器日志失败', 'DOCKER_BATCH_LOGS_FAILED', err);
   }
 });
 
@@ -356,7 +384,7 @@ router.get('/api/docker/trace/:sourceId/:containerId', async (req, res) => {
     const trace = await docker.traceContainerLinks(sourceId, containerId, config);
     res.json(trace);
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '容器链路追踪失败', 'DOCKER_TRACE_FAILED', err);
   }
 });
 
@@ -458,7 +486,7 @@ ${logsText}
       }
     });
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '批量日志分析失败', 'DOCKER_BATCH_ANALYSIS_FAILED', err);
   }
 });
 
@@ -487,7 +515,7 @@ router.get('/api/docker/health-check', async (req, res) => {
     );
     res.json(report);
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '容器健康检查失败', 'DOCKER_HEALTH_CHECK_FAILED', err);
   }
 });
 
@@ -595,7 +623,7 @@ ${problemText}
     });
   } catch (err) {
     console.error('[health-check/analyze]', errorMessage(err));
-    if (!res.headersSent) res.status(500).json({ error: errorMessage(err) });
+    if (!res.headersSent) fail(res, 500, '健康诊断分析失败', 'DOCKER_HEALTH_ANALYSIS_FAILED', err);
     else { res.write(`data: ${JSON.stringify({ error: errorMessage(err) })}\n\n`); res.end(); }
 
     addAnalysisRecord({
@@ -634,7 +662,7 @@ router.post('/api/docker/patrol/now', async (req, res) => {
     broadcast({ type: 'container_patrol', data: { results, timestamp: new Date().toISOString() } });
     res.json({ success: true, results });
   } catch (err) {
-    res.status(500).json({ error: errorMessage(err) });
+    fail(res, 500, '容器日志巡检失败', 'DOCKER_PATROL_FAILED', err);
   }
 });
 
@@ -741,7 +769,7 @@ ${containerText}
     });
   } catch (err) {
     console.error('[patrol/analyze]', errorMessage(err));
-    if (!res.headersSent) res.status(500).json({ error: errorMessage(err) });
+    if (!res.headersSent) fail(res, 500, '巡检结果分析失败', 'DOCKER_PATROL_ANALYSIS_FAILED', err);
     else { res.write(`data: ${JSON.stringify({ error: errorMessage(err) })}\n\n`); res.end(); }
 
     addAnalysisRecord({
@@ -884,7 +912,7 @@ router.post('/api/docker/container/:sourceId/:containerId/analyze', async (req, 
     });
   } catch (err) {
     console.error('[container/analyze]', errorMessage(err));
-    if (!res.headersSent) res.status(500).json({ error: errorMessage(err) });
+    if (!res.headersSent) fail(res, 500, '单容器诊断失败', 'DOCKER_CONTAINER_ANALYSIS_FAILED', err);
     else { res.write(`data: ${JSON.stringify({ error: errorMessage(err) })}\n\n`); res.end(); }
 
     addAnalysisRecord({
@@ -920,6 +948,16 @@ function getDockerConfig(sourceId) {
 }
 
 
+/** 容器操作 → 中文动作名 + 稳定错误码（5xx 时使用） */
+const DOCKER_OP_ERRORS = {
+  startContainer:   { action: '启动容器', code: 'DOCKER_START_FAILED' },
+  stopContainer:    { action: '停止容器', code: 'DOCKER_STOP_FAILED' },
+  restartContainer: { action: '重启容器', code: 'DOCKER_RESTART_FAILED' },
+  pauseContainer:   { action: '暂停容器', code: 'DOCKER_PAUSE_FAILED' },
+  unpauseContainer: { action: '恢复容器', code: 'DOCKER_UNPAUSE_FAILED' },
+  removeContainer:  { action: '删除容器', code: 'DOCKER_REMOVE_FAILED' },
+};
+
 async function runDockerOp(req, res, opName, args = []) {
   // 演示模式：容器 start/stop/restart/pause/unpause/remove 一律禁用
   if (isDemoMode()) return res.status(409).json(DEMO_DISABLED);
@@ -937,6 +975,11 @@ async function runDockerOp(req, res, opName, args = []) {
     // AggregateError 下会退化成字符串 "AggregateError"，同样没有诊断价值。
     const msg = errorMessage(err);
     const status = err.statusCode || (msg.toLowerCase().includes('not found') ? 404 : 500);
+    // 只有 5xx 走统一契约；404「容器不存在」是业务结论，形状保持原样
+    if (status >= 500) {
+      const meta = DOCKER_OP_ERRORS[opName] || { action: '容器操作', code: 'DOCKER_OPERATION_FAILED' };
+      return fail(res, status, `${meta.action}失败`, meta.code, err);
+    }
     res.status(status).json({ error: msg });
   }
 }

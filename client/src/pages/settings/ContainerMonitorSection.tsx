@@ -20,12 +20,73 @@ export interface ContainerMonitorSectionProps {
   containerPatrolEnabled?: boolean;
   containerPatrolInterval?: string;
   containerPatrolLevels?: string[];
+  /**
+   * 容器日志**弹窗**级别（toast）。
+   * 与 containerLogStreamLevels 是两个独立配置：弹窗要克制，入流要全一些。
+   */
+  containerLogWatchLevels?: string[];
+  /** 容器日志**入流**级别（写进日志页）。默认 ERROR/FATAL/WARN。 */
+  containerLogStreamLevels?: string[];
   /** 健康检查：退出超过多少小时算历史容器（0 = 不过滤） */
   containerHealthStaleHours?: number;
   /** 健康检查：过滤「无日志无指标」的容器 */
   containerHealthIgnoreUnobserved?: boolean;
   /** 只写 settings，不带 dirty 标记（原实现这几处也没有 setSaved(false)） */
   onPatch: (patch: Partial<SettingsType>) => void;
+}
+
+const LEVEL_ORDER = ['FATAL', 'ERROR', 'WARN', 'INFO'] as const;
+
+/** 等级多选（巡检 / 弹窗 / 入流 三处共用，样式与行为一致）。 */
+function LevelPicker({
+  label,
+  hint,
+  value,
+  fallback,
+  onChange,
+}: {
+  label: string;
+  hint?: string;
+  value?: string[];
+  fallback: string[];
+  onChange: (next: string[]) => void;
+}) {
+  const current = value && value.length > 0 ? value : fallback;
+  return (
+    <div>
+      <label className="block text-sm text-dark-400 mb-1">{label}</label>
+      {hint && <p className="text-[11px] text-dark-600 mb-1.5">{hint}</p>}
+      <div className="flex flex-wrap gap-2">
+        {LEVEL_ORDER.map((level) => {
+          const selected = current.includes(level);
+          return (
+            <button
+              key={level}
+              type="button"
+              onClick={() => {
+                const next = selected ? current.filter((l) => l !== level) : [...current, level];
+                // 空数组会被服务端读侧归一化成默认级别，但界面上要让人看见「至少留一个」的意图
+                onChange(next);
+              }}
+              className={`px-3 py-1 rounded text-xs font-medium transition-colors ${
+                selected
+                  ? level === 'FATAL'
+                    ? 'bg-red-500/30 text-red-300 border border-red-500/50'
+                    : level === 'ERROR'
+                      ? 'bg-red-500/20 text-red-400 border border-red-500/30'
+                      : level === 'WARN'
+                        ? 'bg-yellow-500/20 text-yellow-400 border border-yellow-500/30'
+                        : 'bg-blue-500/20 text-blue-400 border border-blue-500/30'
+                  : 'bg-dark-800 text-dark-500 border border-dark-700'
+              }`}
+            >
+              {level}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
 }
 
 function ContainerMonitorSection({
@@ -35,6 +96,8 @@ function ContainerMonitorSection({
   containerPatrolEnabled,
   containerPatrolInterval,
   containerPatrolLevels,
+  containerLogWatchLevels,
+  containerLogStreamLevels,
   containerHealthStaleHours,
   containerHealthIgnoreUnobserved,
   onPatch,
@@ -85,6 +148,7 @@ function ContainerMonitorSection({
           </label>
         </div>
         {containerLogWatchEnabled !== false && (
+          <>
           <div className="flex items-center gap-3">
             <label className="text-sm text-dark-400">检查间隔</label>
             <select aria-label="容器日志检查间隔"
@@ -99,6 +163,27 @@ function ContainerMonitorSection({
             </select>
             <span className="text-xs text-dark-600">命中后同一错误 60 秒内不重复弹框</span>
           </div>
+
+          {/* 弹窗级别 vs 入流级别：两个独立配置。
+              弹窗要克制（默认只 ERROR/FATAL），入流可以宽一些（默认加 WARN），
+              否则要么漏信息，要么 24h 刷几十条 toast。 */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 mt-3">
+            <LevelPicker
+              label="弹窗级别（toast）"
+              hint="命中这些级别会在右下角弹出提醒"
+              value={containerLogWatchLevels}
+              fallback={['ERROR', 'FATAL']}
+              onChange={(next) => onPatch({ containerLogWatchLevels: next })}
+            />
+            <LevelPicker
+              label="入流级别（写进日志页）"
+              hint="命中这些级别会写进「日志流」，不弹窗"
+              value={containerLogStreamLevels}
+              fallback={['ERROR', 'FATAL', 'WARN']}
+              onChange={(next) => onPatch({ containerLogStreamLevels: next })}
+            />
+          </div>
+          </>
         )}
       </div>
 
@@ -138,34 +223,12 @@ function ContainerMonitorSection({
               </select>
             </div>
 
-            <div>
-              <label className="block text-sm text-dark-400 mb-1">匹配日志等级</label>
-              <div className="flex flex-wrap gap-2">
-                {['FATAL','ERROR','WARN','INFO'].map(level => {
-                  const selected = (containerPatrolLevels || ['ERROR','FATAL']).includes(level);
-                  return (
-                    <button
-                      key={level}
-                      onClick={() => {
-                        const current = containerPatrolLevels || ['ERROR','FATAL'];
-                        const next = selected ? current.filter(l => l !== level) : [...current, level];
-                        onPatch({ containerPatrolLevels: next });
-                      }}
-                      className={`px-3 py-1 rounded text-xs font-medium transition-colors ${
-                        selected
-                          ? level === 'FATAL' ? 'bg-red-500/30 text-red-300 border border-red-500/50'
-                          : level === 'ERROR' ? 'bg-red-500/20 text-red-400 border border-red-500/30'
-                          : level === 'WARN' ? 'bg-yellow-500/20 text-yellow-400 border border-yellow-500/30'
-                          : 'bg-blue-500/20 text-blue-400 border border-blue-500/30'
-                          : 'bg-dark-800 text-dark-500 border border-dark-700'
-                      }`}
-                    >
-                      {level}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+            <LevelPicker
+              label="匹配日志等级"
+              value={containerPatrolLevels}
+              fallback={['ERROR', 'FATAL']}
+              onChange={(next) => onPatch({ containerPatrolLevels: next })}
+            />
           </div>
         )}
       </div>

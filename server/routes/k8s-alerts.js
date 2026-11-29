@@ -159,9 +159,59 @@ function upstreamError(message) {
   return err;
 }
 
+// ─── 5xx 错误契约（P2-6 在本路由的落地）──────────────────────────────
+/** `detail` 摘要上限（单行、≤200 字、不含 stack） */
+const ERROR_DETAIL_MAX = 200;
+
+/** errorMessage(err) → 单行摘要（去掉堆栈行、截断到 ERROR_DETAIL_MAX） */
+export function summarizeErrorDetail(err) {
+  const text = String(errorMessage(err) ?? '')
+    .split('\n')
+    .filter((line) => !/^\s+at\s/.test(line) && !line.includes('node:internal'))
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return undefined;
+  return text.length > ERROR_DETAIL_MAX ? `${text.slice(0, ERROR_DETAIL_MAX - 1)}…` : text;
+}
+
+/** 5xx 状态码 → 稳定错误码（`K8S_ALERTS_*`）；个别端点可用第 4 个参数覆盖 */
+const K8S_ALERTS_5XX_CODE = Object.freeze({
+  500: 'K8S_ALERTS_INTERNAL_ERROR',
+  502: 'K8S_ALERTS_UPSTREAM_FAILED',
+  503: 'K8S_ALERTS_SERVICE_UNAVAILABLE',
+  504: 'K8S_ALERTS_TIMEOUT',
+});
+
+/**
+ * 5xx 的 `error` 必须能直接给前端 toast（中文）。
+ * 上游/传输层的英文报错补一句中文前缀，原文完整保留在 `detail` 里 ——
+ * 「ECONNREFUSED / deadline exceeded / i/o timeout」这类诊断信息一个字都不丢。
+ */
+function chineseError(text, fallback) {
+  const value = String(text ?? '').trim();
+  if (!value) return fallback;
+  return /[\u4e00-\u9fa5]/.test(value) ? value : `${fallback}：${value}`;
+}
+
+/** 5xx 契约体 `{ error, code, detail? }`（4xx 保持原本的 `{ error }`，前端已在用） */
+function json5xx(res, status, err, code, fallbackError) {
+  const stable = /^K8S_ALERTS_[A-Z0-9_]+$/.test(String(code ?? ''))
+    ? code
+    : (K8S_ALERTS_5XX_CODE[status] || 'K8S_ALERTS_REQUEST_FAILED');
+  const body = { error: chineseError(errorMessage(err), fallbackError), code: stable };
+  const detail = summarizeErrorDetail(err);
+  if (detail) body.detail = detail;
+  res.status(status).json(body);
+}
+
 /** 统一错误出口：`err.statusCode` 优先，否则用兜底状态（本文件兜底 502） */
-function sendError(res, err, fallbackStatus = 502) {
+function sendError(res, err, fallbackStatus = 502, code) {
   const status = Number(err?.statusCode) || fallbackStatus;
+  if (status >= 500) {
+    json5xx(res, status, err, code, 'Kubernetes 告警汇总失败');
+    return;
+  }
   res.status(status).json({ error: errorMessage(err) });
 }
 
@@ -547,7 +597,8 @@ export function createK8sAlertsRouter({ ensureSettings, createClient, now } = {}
     try {
       record = k8sStore.getClusterRecord(ensureSettings(), clusterId);
     } catch (err) {
-      res.status(500).json({ error: errorMessage(err) });
+      // 读集群配置（store）失败 → 500 + 稳定码（契约见 sendError）
+      sendError(res, err, 500, 'K8S_ALERTS_CLUSTER_CONFIG_FAILED');
       return;
     }
     if (!record) {

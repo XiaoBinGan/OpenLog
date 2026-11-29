@@ -319,7 +319,9 @@ export default function DiffPreview({
           data-testid="infra-apply-error"
           className="mt-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-[11px] text-red-300 break-words"
         >
-          执行失败：{applyError}
+          {/* 服务端 v1.7.3 起 error 自带业务描述（如「执行失败」「服务端干跑失败」），
+              前端再拼一次前缀会显示成「执行失败：执行失败」。这里直接展示服务端文案。 */}
+          {applyError}
         </div>
       )}
       {applyNotice && (
