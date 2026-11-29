@@ -301,8 +301,10 @@ export default function Dashboard() {
           
           // 远程设备没有实时 WebSocket，创建模拟历史数据
           const now = Date.now();
+          // 服务端现在给的是**速率**，首次采样为 null（没有基线）。图表只能画数值，
+          // 这里把 null 当 0 是刻意的；文案侧（下面的卡片）才显示「—」。
           const remoteNetworkBps = Array.isArray(statsData.network) && statsData.network[0]
-            ? statsData.network[0].rx + statsData.network[0].tx
+            ? (statsData.network[0].rx ?? 0) + (statsData.network[0].tx ?? 0)
             : 0;
           const mockHistory: MonitorHistory[] = Array.from({ length: 30 }, (_, i) => ({
             id: i,
@@ -369,6 +371,24 @@ export default function Dashboard() {
   const formatPercent = (val: number | undefined | null) => {
     if (val === undefined || val === null || isNaN(val)) return '0.0';
     return val.toFixed(1);
+  };
+
+  /**
+   * 网络速率文案。
+   *
+   * 服务端把 rx/tx 从「累计字节」改成「bytes/s」后，首次采样必然是 null（没有基线）。
+   * 之前这里直接相加，null + null 会静默变成 0，界面显示「0 B/s」——看起来像没有流量，
+   * 实际是「还不知道」。所以 null 一律显示「—」，只有真拿到速率才格式化。
+   */
+  const netRateText = (
+    net: { rx?: number | null; tx?: number | null } | undefined,
+    remote: boolean,
+    field: 'both' | 'tx' = 'both',
+  ) => {
+    if (!net) return remote ? 'N/A' : '—';
+    const value = field === 'tx' ? net.tx : (net.rx ?? 0) + (net.tx ?? 0);
+    if (value == null) return '—';
+    return formatBytes(value) + '/s';
   };
 
   const formatBytes = (bytes: number) => {
@@ -485,13 +505,11 @@ export default function Dashboard() {
                 <span className="text-xs text-dark-400">网络</span>
               </div>
               <div className="text-2xl font-bold">
-                {stats?.network?.[0] 
-                  ? formatBytes(stats.network[0].rx + stats.network[0].tx) + '/s'
-                  : isRemote ? 'N/A' : '0 B/s'}
+                {netRateText(stats?.network?.[0], isRemote)}
               </div>
               {!isRemote && (
                 <div className="mt-2 text-xs text-dark-500">
-                  ↑ {stats?.network?.[0] ? formatBytes(stats.network[0].tx) + '/s' : '0 B/s'}
+                  ↑ {netRateText(stats?.network?.[0], false, 'tx')}
                 </div>
               )}
             </div>

@@ -75,7 +75,7 @@ function AssistantContextSection({ assistantContext, onSetContextField, onDirty 
             ))}
           </div>
           <div className="mt-2 flex items-center gap-2">
-            <input
+            <input aria-label="模型上下文窗口（tokens）"
               type="number" min={8_000} max={1_048_576} step={1024}
               value={win}
               onChange={e => setCtx({ windowTokens: Number(e.target.value) })}
@@ -93,7 +93,7 @@ function AssistantContextSection({ assistantContext, onSetContextField, onDirty 
               {(clamped / 1000).toFixed(0)}k / {(win / 1000).toFixed(0)}k（占窗口 {budgetPct}%）
             </span>
           </div>
-          <input
+          <input aria-label="上下文预算（tokens）"
             type="range" min={4_000} max={maxBudget} step={1024}
             value={clamped}
             onChange={e => setCtx({ budgetTokens: Number(e.target.value) })}
@@ -151,7 +151,7 @@ function AssistantContextSection({ assistantContext, onSetContextField, onDirty 
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="mb-1.5 block text-sm text-dark-300">最大轮数</label>
-              <input
+              <input aria-label="助手最大轮数"
                 type="number" min={1} max={200}
                 value={ctx.maxRounds ?? 30}
                 onChange={e => setCtx({ maxRounds: Number(e.target.value) })}
@@ -160,7 +160,7 @@ function AssistantContextSection({ assistantContext, onSetContextField, onDirty 
             </div>
             <div>
               <label className="mb-1.5 block text-sm text-dark-300">最大时长（分钟）</label>
-              <input
+              <input aria-label="助手最大时长（分钟）"
                 type="number" min={1} max={120}
                 value={Math.round((ctx.maxWallMs ?? 600_000) / 60_000)}
                 onChange={e => setCtx({ maxWallMs: Number(e.target.value) * 60_000 })}

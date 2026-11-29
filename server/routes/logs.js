@@ -20,6 +20,48 @@ import { isDemoMode, DEMO_DISABLED, demoJson } from '../demo/mode.js';
 import * as demoFixtures from '../demo/fixtures.js';
 import * as demoObservability from '../demo/fixtures-observability.js';
 
+/**
+ * 把 query 里的数字参数收敛成「一定合法」的整数。
+ *
+ * 背景（243 生产报告 P1-1）：这里原来直接 `parseInt(req.query.limit)`，
+ * `?limit=abc` → NaN → 一路作为 LIMIT 参数进 SQL：
+ *   · SQLite：`500 {"error":"datatype mismatch"}`
+ *   · Postgres：`500 {"error":"invalid input syntax for type bigint: \"NaN\""}`
+ *     （错误还会进 PG 日志）
+ *
+ * 规则与 routes/monitor.js 的 `/api/monitor/history` 完全一致：
+ *   · 缺失 / 非数字 → 回退默认值（**不**返回 400，前端轮询不能被打断）
+ *   · 越过边界 → 截断到 [min, max]（limit 最小 1、上限 5000）
+ *
+ * 负数的处理也和上面一致：`limit=-1` 不是「非法」而是「越界」，截成 1，
+ * 避免 `LIMIT -1` 在部分驱动里变成「不限量」。
+ *
+ * @param {unknown} value    原始 query 值（可能是字符串/数组/undefined）
+ * @param {number} fallback  缺失或非数字时的默认值
+ * @param {{ min?: number, max?: number }} [bounds]
+ * @returns {number} 一定落在 [min, max] 内的整数
+ */
+export function intParam(value, fallback, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) {
+  // query 里同名参数重复出现时 express 给的是数组，`parseInt(['1','2'])` = 1，
+  // 行为与取第一个值一致，不需要额外分支。
+  const parsed = parseInt(value, 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(Math.max(parsed, min), max);
+}
+
+/**
+ * 把 query 里的时间参数转成「秒级时间戳」，解析不出来就返回 null。
+ *
+ * 原来直接 `Math.floor(new Date(x).getTime() / 1000)`：`?startDate=abc` → NaN，
+ * `r.timestamp >= NaN` 恒为 false，用户看到的是「空列表」而不是「参数写错了」。
+ * 这里改成「算不出时间就当没传」，回退到不过滤（与 limit 的处理态度一致）。
+ */
+export function timestampParam(value) {
+  if (!value) return null;
+  const ts = Math.floor(new Date(value).getTime() / 1000);
+  return Number.isFinite(ts) ? ts : null;
+}
+
 export default function createLogsRouter({ logs, ensureSettings, saveLog, broadcast }) {
   const router = express.Router();
 
@@ -56,17 +98,33 @@ export default function createLogsRouter({ logs, ensureSettings, saveLog, broadc
 
 // Get logs
 router.get('/api/logs', (req, res) => {
-  const { level, source, search, limit = 100, offset = 0 } = req.query;
+  const { level, source, search } = req.query;
 
   // 演示模式：内存环形缓冲里通常只有启动那两行，读它等于演示空白。
   // 过滤/分页语义由 fixture 内部按真实实现的顺序与规则复刻（level → source →
   // search → total → slice），所以这里不做任何二次处理。
+  //
+  // 注意：这里故意传**原始 query 值**（fixture 自己 parseInt，且它按旧语义
+  // 「NaN → 空页」实现，由 demo-observability.test.js 钉住）。本文件只收敛
+  // 真实分支的参数 —— 演示数据是另一套 fixture，改它属于另一处改动范围。
   if (isDemoMode()) {
     return res.json(demoLogPage(
-      demoValue('demoLogEntries', { level, source, search, limit, offset }),
+      demoValue('demoLogEntries', {
+        level,
+        source,
+        search,
+        limit: req.query.limit ?? 100,
+        offset: req.query.offset ?? 0,
+      }),
       { logs: [], total: 0 },
     ));
   }
+
+  // 真实分支：与 /api/logs/history 同一套规则 —— 非法回退默认值，
+  // limit 最小 1、上限 5000；原来 `slice(parseInt(offset), parseInt(offset) + parseInt(limit))`
+  // 在 `?limit=abc` 时得到 `slice(NaN, NaN)` → 永远空列表，看起来像「日志丢了」。
+  const limit = intParam(req.query.limit, 100, { min: 1, max: 5000 });
+  const offset = intParam(req.query.offset, 0, { min: 0 });
 
   let result = [...logs];
 
@@ -84,7 +142,7 @@ router.get('/api/logs', (req, res) => {
   }
 
   const total = result.length;
-  result = result.slice(parseInt(offset), parseInt(offset) + parseInt(limit));
+  result = result.slice(offset, offset + limit);
 
   res.json({ logs: result, total });
 });
@@ -92,8 +150,11 @@ router.get('/api/logs', (req, res) => {
 // 获取持久化历史日志（从数据库）
 router.get('/api/logs/history', async (req, res) => {
   const { machine_id, severity, startDate, endDate } = req.query;
-  const limit = req.query.limit ?? 200;
-  const offset = req.query.offset ?? 0;
+  // 与 routes/monitor.js `/api/monitor/history` 同一套规则：先 parse，再判有限性，
+  // 非法/缺失回退默认值，上限 5000、最小 1。**不回 400** —— 前端 30 秒轮询
+  // 不该因为参数写错就断流，回退默认值能直接恢复。
+  const limit = intParam(req.query.limit, 200, { min: 1, max: 5000 });
+  const offset = intParam(req.query.offset, 0, { min: 0 });
 
   // 演示模式：不读库（演示机多半没开日志持久化，表是空的）。
   // 返回形状与真实分支完全一致：{ logs, total, source: 'database' } + demo 标记。
@@ -105,16 +166,16 @@ router.get('/api/logs/history', async (req, res) => {
   }
 
   try {
-    const records = await listLogRecords({ machine_id, severity, limit: parseInt(limit), offset: parseInt(offset) });
+    const records = await listLogRecords({ machine_id, severity, limit, offset });
     
-    // 可选：按时间范围过滤
+    // 可选：按时间范围过滤（解析不出时间就当没传，不能变成「恒空列表」）
     let filtered = records;
-    if (startDate) {
-      const startTs = Math.floor(new Date(startDate).getTime() / 1000);
+    const startTs = timestampParam(startDate);
+    const endTs = timestampParam(endDate);
+    if (startTs !== null) {
       filtered = filtered.filter(r => r.timestamp >= startTs);
     }
-    if (endDate) {
-      const endTs = Math.floor(new Date(endDate).getTime() / 1000);
+    if (endTs !== null) {
       filtered = filtered.filter(r => r.timestamp <= endTs);
     }
     
@@ -130,7 +191,10 @@ router.delete('/api/logs/history', async (req, res) => {
   if (isDemoMode()) return res.status(409).json(DEMO_DISABLED);
   try {
     const { maxAgeDays } = req.query;
-    const days = parseInt(maxAgeDays) || ensureSettings().logPersistenceMaxAge || 7;
+    // 同一套收敛规则：`?maxAgeDays=abc` 回退到配置值，负数不再出现
+    // （原来是 `parseInt(x) || 7`，`-5` 会把 cutoff 推到未来 → 清空整表）。
+    const defaultDays = intParam(ensureSettings().logPersistenceMaxAge, 7, { min: 1, max: 3650 });
+    const days = intParam(maxAgeDays, defaultDays, { min: 1, max: 3650 });
     const cutoffTs = Math.floor(Date.now() / 1000) - days * 86400;
     
     const db = getDb();

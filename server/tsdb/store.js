@@ -42,6 +42,19 @@ const MAX_ROWS_PER_INSERT = 500;
 export const MAX_READ_ROWS = 200_000;
 
 /**
+ * 存储概况（`/api/tsdb/status` 的 `storage` 段）缓存多久。
+ *
+ * 为什么必须缓存：这个面板统计原本每次请求都跑一条
+ * `SELECT COUNT(*) , MIN(ts_ms), MAX(ts_ms) FROM ts_sample` —— 三个聚合写在
+ * 同一条语句里，优化器只能老老实实遍历全表。生产库 5.5GB / 495 万行时
+ * 单次 1138ms（慢查询阈值 200ms），面板每刷一次就把整个实例拖住。
+ *
+ * 取 45s（30–60s 区间内）：面板按 5–15s 轮询，45s 让绝大多数请求直接命中缓存；
+ * 又短于「运维想看到新数字」的等待容忍度。详见 stats()。
+ */
+export const STATS_CACHE_TTL_MS = 45_000;
+
+/**
  * @param {object} deps
  * @param {() => ({run:Function,get:Function,all:Function})|null} deps.getDb 取适配层
  * @param {() => string} [deps.getDbType] 取数据库类型
@@ -59,6 +72,18 @@ export function createTsdbStore(deps = {}) {
   let schemaReady = false;
   /** 上次 schema 初始化失败的原因，供 /api/tsdb/status 报告 */
   let schemaError = null;
+  /**
+   * 存储概况缓存 `{ at, value }`。value 里只放**查库得来**的字段
+   * （seriesCount / sampleCount / oldestMs / newestMs / estimated / error），
+   * 内存里现成的字段（cachedSeries 等）每次重新算 —— 它们本来 O(1)，
+   * 缓存它们只会让面板显示过期数字。
+   */
+  let statsCache = null;
+  /**
+   * 单飞句柄：TTL 刚过期时并发的 N 个请求共用这一个 in-flight Promise，
+   * 否则就是「缓存穿透」，一瞬间又打出一串全表扫。
+   */
+  let statsInFlight = null;
 
   function dbType() {
     try {
@@ -105,6 +130,8 @@ export function createTsdbStore(deps = {}) {
   function resetCache() {
     idCache.clear();
     seriesCache.clear();
+    // 序列索引一变，面板上的 seriesCount / sampleCount 就不该再拿旧缓存顶着
+    statsCache = null;
   }
 
   /**
@@ -423,6 +450,8 @@ LIMIT ${limit - total}`;
     const cutoff = now() - Math.max(0, Number(retentionMs) || 0);
     try {
       const res = await db.run('DELETE FROM ts_sample WHERE ts_ms < ?', cutoff);
+      // 删完立刻作废统计缓存：否则面板会继续报删之前的行数，最长要等一个 TTL
+      statsCache = null;
       return { deleted: Number(res?.changes) || 0 };
     } catch {
       return { deleted: 0 };
@@ -460,6 +489,7 @@ WHERE ts_ms < ?
   )`,
         cutoff,
       );
+      statsCache = null; // 同 pruneSamples：删完作废统计缓存
       return { deleted: Number(res?.changes) || 0 };
     } catch {
       return { deleted: 0 };
@@ -488,6 +518,7 @@ WHERE ts_ms < ?
   AND series_id IN (SELECT id FROM ts_series WHERE name LIKE ? ESCAPE '\\')`,
         cutoff, like,
       );
+      statsCache = null; // 同 pruneSamples：删完作废统计缓存
       return { deleted: Number(res?.changes) || 0 };
     } catch {
       return { deleted: 0 };
@@ -571,32 +602,207 @@ WHERE ts_ms < ?
     }
   }
 
-  /** 存储概况（/api/tsdb/status 用） */
-  async function stats() {
-    const db = getDb();
-    const out = {
-      ready: schemaReady,
-      error: schemaError,
-      dbType: dbType(),
+  /**
+   * 采样表行数 —— **绝不在大表上跑 count(*)**。
+   *
+   * PG：读 `pg_class.reltuples`。它是上次 ANALYZE/VACUUM 采样出来的估算值，
+   *     查询只读一行目录元数据，代价 O(1)（实测 <1ms，与表大小无关）。
+   *     误差来源：统计之后新增的行不计入 —— 抓取是持续写入，实际行数通常
+   *     比 reltuples 略多几个百分点，面板展示完全够用。
+   *     `reltuples = -1` 表示这张表从未被 analyze 过（PG 14+ 对刚建的空表就是 -1），
+   *     此时估算不可用；能出现这种状态只可能是表刚建好还没数据，退回精确
+   *     count(*) 没有性能风险，但结果按「精确」上报（estimated: false）。
+   * SQLite：`MAX(rowid)`。rowid 由 SQLite 自增维护，取最大值是 B-tree 最右叶子
+   *     定位，O(log n)，不是计数扫描。误差来源：删除行后 rowid 不连续，
+   *     `MAX(rowid) >= 真实行数`。保留期清理一直在删尾部之外的老点，所以误差会
+   *     累积（可能偏大几百甚至几千行，相对 495 万行是 0.1% 量级），
+   *     因此对外一律标 `estimated: true`，不冒充满行数。
+   * MySQL：`information_schema.TABLES.TABLE_ROWS`，同样是估算（InnoDB 的统计采样）。
+   *
+   * @param {object} db 适配层
+   * @param {string} t 归一化后的方言
+   * @returns {Promise<{n:number, estimated:boolean}>}
+   */
+  async function estimateSampleCount(db, t) {
+    if (t === 'postgres') {
+      const row = await db.get("SELECT reltuples::bigint AS n FROM pg_class WHERE relname = 'ts_sample'");
+      const est = Number(row?.n);
+      if (Number.isFinite(est) && est >= 0) return { n: est, estimated: true };
+      // reltuples = -1（从未 analyze）：此时表必然极小，精确 count 不构成慢查询
+      const exact = await db.get('SELECT COUNT(*) AS n FROM ts_sample');
+      return { n: Number(exact?.n) || 0, estimated: false };
+    }
+
+    if (t === 'mysql') {
+      const row = await db.get(
+        `SELECT TABLE_ROWS AS n FROM information_schema.TABLES
+          WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'ts_sample'`,
+      );
+      if (row && row.n != null) return { n: Number(row.n) || 0, estimated: true };
+      // information_schema 还没刷新出这张表（刚建表）：精确 count 不会慢
+      const exact = await db.get('SELECT COUNT(*) AS n FROM ts_sample');
+      return { n: Number(exact?.n) || 0, estimated: false };
+    }
+
+    // SQLite（默认分支）
+    try {
+      const row = await db.get('SELECT MAX(rowid) AS n FROM ts_sample');
+      return { n: Number(row?.n) || 0, estimated: true };
+    } catch (err) {
+      // 只有 WITHOUT ROWID 表没有 rowid 列（本项目 DDL 建的是普通表，属兜底路径）。
+      // 其它错误（database is locked / 连接断）必须往上抛：拿 count(*) 兜底等于
+      // 把刚拆掉的全表扫又请回来，还会把「查不到」伪装成「0 行」。
+      if (!/rowid|no such column|unknown column|does not exist/i.test(String(err?.message || err))) {
+        throw err;
+      }
+      const exact = await db.get('SELECT COUNT(*) AS n FROM ts_sample');
+      return { n: Number(exact?.n) || 0, estimated: false };
+    }
+  }
+
+  /**
+   * 时间边界 —— 走索引正/反序取一条，而不是 `MIN()/MAX()` 聚合。
+   *
+   * 关键点：PG 其实对单独的 `MIN(ts_ms)`/`MAX(ts_ms)` 有索引捷径优化，
+   * 但旧写法把 `COUNT(*)` 和它们写在**同一条 SELECT** 里 —— 一旦语句里有
+   * 需要遍历全表的聚合，优化器就无法用索引捷径回答 min/max，整条语句退化成
+   * 一次完整的 495 万行扫描。拆成独立语句才是这一步真正生效的原因。
+   *
+   * 依赖 `ts_sample(ts_ms)` 索引（tsdbDdl 里的 idx_ts_sample_ts）：
+   *   ORDER BY ts_ms ASC  LIMIT 1 → 索引正序取第一条
+   *   ORDER BY ts_ms DESC LIMIT 1 → 索引反向取第一条
+   * 两者都是 O(log n) 的索引定位。**若该索引缺失**，两条查询会退化成
+   * 全表扫 + 排序（O(n log n)，PG 上还要落盘 sort），那就比原来的聚合更糟 ——
+   * 所以这个优化和数据访问路径强绑定，索引必须在（见交付报告里的 DDL 建议）。
+   *
+   * @returns {Promise<{oldestMs:number|null, newestMs:number|null}>}
+   */
+  async function sampleTimeBounds(db) {
+    const lo = await db.get('SELECT ts_ms FROM ts_sample ORDER BY ts_ms ASC LIMIT 1');
+    const hi = await db.get('SELECT ts_ms FROM ts_sample ORDER BY ts_ms DESC LIMIT 1');
+    return {
+      oldestMs: lo && lo.ts_ms != null ? Number(lo.ts_ms) : null,
+      newestMs: hi && hi.ts_ms != null ? Number(hi.ts_ms) : null,
+    };
+  }
+
+  /**
+   * 真正查库的部分 —— 只有缓存未命中且没有 in-flight 请求时才会走到。
+   *
+   * 预期耗时：4 条 O(1)/O(log n) 查询，合计亚毫秒到几毫秒，
+   * 与表大小基本无关，远低于 200ms 慢查询阈值。
+   * 分三段 try：某一段失败不该把另外两段的真实结果一起吞成 null。
+   */
+  async function computeStats(db) {
+    const t = dbType();
+    const value = {
       seriesCount: null,
       sampleCount: null,
       oldestMs: null,
       newestMs: null,
-      cachedSeries: idCache.size,
+      estimated: false,
+      error: null,
     };
-    if (!db) return out;
-    if (!(await ensureSchema())) return out;
+    const fail = (err) => {
+      if (!value.error) value.error = String(err?.message || err);
+    };
+
+    // ts_series 是几千行的字典表，与采样表不是一个量级，精确 count 仍是毫秒级；
+    // 而「序列数」是容量判断的依据，必须准。
     try {
       const s = await db.get('SELECT COUNT(*) AS n FROM ts_series');
-      out.seriesCount = Number(s?.n) || 0;
-      const p = await db.get('SELECT COUNT(*) AS n, MIN(ts_ms) AS lo, MAX(ts_ms) AS hi FROM ts_sample');
-      out.sampleCount = Number(p?.n) || 0;
-      out.oldestMs = p?.lo != null ? Number(p.lo) : null;
-      out.newestMs = p?.hi != null ? Number(p.hi) : null;
-    } catch (err) {
-      out.error = String(err?.message || err);
+      value.seriesCount = Number(s?.n) || 0;
+    } catch (err) { fail(err); }
+
+    try {
+      const est = await estimateSampleCount(db, t);
+      value.sampleCount = est.n;
+      value.estimated = est.estimated;
+    } catch (err) { fail(err); }
+
+    try {
+      const b = await sampleTimeBounds(db);
+      value.oldestMs = b.oldestMs;
+      value.newestMs = b.newestMs;
+    } catch (err) { fail(err); }
+
+    return value;
+  }
+
+  /**
+   * 存储概况（`/api/tsdb/status` 的 `storage` 段）。
+   *
+   * ## 对外契约（字段名不变，`estimated` 为 P2-7 新增）
+   *
+   * | 字段 | 含义 |
+   * |---|---|
+   * | `seriesCount` | 精确序列数 |
+   * | `sampleCount` | 采样行数，**可能是估算值**，看 `estimated` |
+   * | `oldestMs` / `newestMs` | 精确（索引定位到的真实首/末点） |
+   * | `estimated` | `true` = sampleCount 是估算值 |
+   *
+   * 前端可以照旧用 `sampleCount`，被 `estimated: true` 时改成「约 N 行」
+   * （例如 `${estimated ? '约 ' : ''}${sampleCount.toLocaleString()} 行`），
+   * 免得运维拿估算值和 Grafana 的精确值对不上时以为丢了数据。
+   *
+   * ## 性能契约
+   *
+   * - 缓存命中（TTL 内）：**0 条 SQL**；
+   * - 未命中：4 条 O(1)/O(log n) 查询（见 estimateSampleCount / sampleTimeBounds）；
+   * - TTL 到期瞬间的并发：单飞，只放一个请求进库，其余等同一个 Promise。
+   *
+   * @returns {Promise<object>}
+   */
+  async function stats() {
+    const db = getDb();
+    /**
+     * 内存字段现算（每次都重新取）：本来就 O(1)，缓存它们只会让面板显示过期的
+     * 缓存大小。注意必须在 `await ensureSchema()` **之后**取 —— 之前取会拿到
+     * 首轮的 ready:false。
+     */
+    const snapshot = (extra) => ({
+      ready: schemaReady,
+      error: schemaError,
+      dbType: dbType(),
+      cachedSeries: idCache.size,
+      ...extra,
+    });
+    const empty = {
+      seriesCount: null,
+      sampleCount: null,
+      oldestMs: null,
+      newestMs: null,
+      estimated: false,
+    };
+    if (!db) return snapshot(empty);
+    if (!(await ensureSchema())) return snapshot(empty);
+
+    const at = now();
+    if (statsCache && at - statsCache.at < STATS_CACHE_TTL_MS) {
+      return snapshot(statsCache.value);
     }
-    return out;
+
+    // 单飞：TTL 刚过期时并发 N 个请求（面板 + 自采集 + /api/v1/alert_groups
+    // 都可能同时问）只让第一个真正查库，其余 await 同一个 Promise。
+    if (!statsInFlight) statsInFlight = computeStats(db);
+    const inflight = statsInFlight;
+    let value;
+    try {
+      value = await inflight;
+    } catch (err) {
+      value = { ...empty, error: String(err?.message || err) };
+    } finally {
+      if (statsInFlight === inflight) statsInFlight = null;
+    }
+
+    // 失败不缓存：一次抖动不该让面板在 45s 里反复报同一个错
+    if (!value.error) statsCache = { at, value };
+    return snapshot(value);
+  }
+
+  /** 手动作废统计缓存（清理/迁移后想让面板立刻刷新时用） */
+  function invalidateStatsCache() {
+    statsCache = null;
   }
 
   return {
@@ -614,6 +820,7 @@ WHERE ts_ms < ?
     pruneDownsampledBefore,
     pruneOrphanSeries,
     stats,
+    invalidateStatsCache,
   };
 }
 

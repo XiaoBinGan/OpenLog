@@ -807,6 +807,36 @@ export async function ensureColumns({
   return result;
 }
 
+/**
+ * 日志持久化约定的「本地文件」虚拟主机 id。
+ *
+ * 为什么 db 层要认识这个常量：`log_records.machine_id` 是指向 `machines(id)` 的
+ * 硬外键，而采集侧（server/index.js 的 saveLog）一直写的是 `machine_id: 'default'`。
+ * 两边各写各的字符串、库里又没有这一行，结果就是**所有**持久化插入都被外键拒掉，
+ * 而且只体现在一条 console.warn 里（P0-2）。把 id 定义在这一层，播种也在这里做，
+ * 任何调用 initDb() 的进程都不会再踩这个坑。
+ */
+export const DEFAULT_LOCAL_MACHINE_ID = 'default';
+export const DEFAULT_LOCAL_MACHINE_NAME = '本地日志文件';
+
+/**
+ * 方言化的「确保默认 machines 行存在」SQL（纯函数，便于断言生成结果）。
+ *
+ * 三方言写法不同，但语义一致 = INSERT ... ON CONFLICT DO NOTHING：
+ *  - SQLite：`INSERT OR IGNORE`
+ *  - PostgreSQL：`ON CONFLICT (id) DO NOTHING`
+ *  - MySQL：`INSERT IGNORE`
+ * 之所以不用 `INSERT ... WHERE NOT EXISTS`：并发下会互相竞争，ON CONFLICT 交给库解决。
+ */
+export function defaultMachineSeedSql(type, { id = DEFAULT_LOCAL_MACHINE_ID, name = DEFAULT_LOCAL_MACHINE_NAME } = {}) {
+  const head = type === 'sqlite'
+    ? 'INSERT OR IGNORE INTO machines (id, type, name) VALUES (?, ?, ?)'
+    : type === 'mysql'
+      ? 'INSERT IGNORE INTO machines (id, type, name) VALUES (?, ?, ?)'
+      : 'INSERT INTO machines (id, type, name) VALUES (?, ?, ?) ON CONFLICT (id) DO NOTHING';
+  return { sql: head, params: [id, 'local', name] };
+}
+
 async function runMigrations() {
   if (!db) return;
 
@@ -822,6 +852,16 @@ async function runMigrations() {
 
   // 兼容旧数据：补列。先探测再决定，缺哪列补哪列（各库都不支持 ADD COLUMN IF NOT EXISTS）
   await ensureColumns({ db, dbType });
+
+  // 播种默认 machines 行：machines 表刚建好时是空的，而 log_records 的
+  // machine_id 外键要求它存在。失败只 warn —— 播种失败不该让启动失败，
+  // 运行时 server/index.js 的 ensureLogPersistenceMachine 还会再补一次。
+  try {
+    const seed = defaultMachineSeedSql(dbType);
+    await Promise.resolve(db.run(seed.sql, seed.params));
+  } catch (err) {
+    console.warn('[DB] 播种默认 machines 记录失败（日志持久化可能被外键拒绝）:', errorMessage(err));
+  }
 }
 
 // ─── CRUD helpers ────────────────────────────────────────────────────────────

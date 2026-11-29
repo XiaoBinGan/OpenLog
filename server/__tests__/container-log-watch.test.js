@@ -90,8 +90,10 @@ describe('collectAlerts —— 命中/去重/冷却', () => {
 
   it('签名 Map 不会无限增长（超过 500 会清理过期项）', () => {
     const state = {};
+    // 同上：模板里不能带数字（数字会被归一化成同一个指纹），用两位字母生成 600 个不同模板
+    const word = (i) => String.fromCharCode(97 + (i % 26)) + String.fromCharCode(97 + Math.floor(i / 26));
     for (let i = 0; i < 600; i++) {
-      collectAlerts([line(`ERROR unique pattern ${i}`)], state, { now: 1000 + i, cooldownMs: 10 });
+      collectAlerts([line(`ERROR unique pattern ${word(i)}`)], state, { now: 1000 + i, cooldownMs: 10 });
     }
     expect(state.sigCooldown.size).toBeLessThanOrEqual(501);
   });
@@ -142,7 +144,11 @@ describe('ContainerLogWatcher —— 实时监听', () => {
 
   it('单轮单容器最多推 5 条，其余合并为 suppressed 计数', async () => {
     const alerts = [];
-    const lines = Array.from({ length: 8 }, (_, i) => frame(`2026-10-26T18:35:${10 + i}Z ERROR distinct failure ${i}\n`));
+    // 注意：这里必须用**不同模板**的消息。P2-8 之后指纹会把数字归一化成 `<n>`，
+    // 原来写的 `distinct failure ${i}` 8 条其实是同一个指纹，只会报 1 条 —— 那是
+    // 指纹归并的正确行为，不是本用例要测的「单轮 5 条上限」。
+    const words = ['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta', 'eta', 'theta'];
+    const lines = words.map((w, i) => frame(`2026-10-26T18:35:${10 + i}Z ERROR distinct failure ${w}\n`));
     const w = new ContainerLogWatcher({
       listRunningSources: async () => makeSources([{ id: 'idxxxx', shortId: 'id', name: 'svc' }]),
       fetchLogs: async () => Buffer.concat(lines),

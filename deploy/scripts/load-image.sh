@@ -57,6 +57,11 @@ echo ""
 echo "✅ 恢复完成: ${LOADED_REF:-（未解析到 tag，用 docker images 确认）}"
 echo "   起容器示例:"
 echo "   docker rm -f openlog && docker run -d --name openlog --network host --restart unless-stopped \\"
+# 健康检查：restart 只管进程退出，管不了「进程活着但不回 HTTP」；判据是状态码 < 500
+# （401 说明进程在正常响应鉴权，同样算健康）
+HC_CMD="node -e \"fetch('http://127.0.0.1:'+(process.env.PORT||3011)+'/api/health').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))\""
+echo "     $(printf '%q ' --health-cmd "$HC_CMD") \\"
+echo "     --health-interval=30s --health-timeout=5s --health-retries=3 --health-start-period=40s \\"
 echo "     -e NODE_ENV=production -e PORT=3001 -e HOST=0.0.0.0 \\"
 echo "     -e OPENLOG_DB_TYPE=postgres -e OPENLOG_DATABASE_URL='<连接串>' \\"
 echo "     -v <DATA_DIR>:/app/data -v openlog-logs:/app/logs ${LOADED_REF:-openlog:latest}"

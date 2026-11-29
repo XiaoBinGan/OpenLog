@@ -5,6 +5,81 @@
 
 ---
 
+## v1.7.1 — 2026-11-29
+
+243 生产测试报告（`openlog-243-测试报告.md`，20 条有效缺陷）的修复版。**7 项由 6 个并行代理同时完成**，逐条对应报告编号。
+
+### P0（阻断）——日志主链路不丢数据
+
+- **P0-1 多行追加只采最后一行**：`readLastLine` → `readFromOffset`（按字节扫 `\n`，末尾半行不消费、偏移停在字符边界）+
+  `drainFromOffset`（单轮 4MB / 5000 行 / 8 轮追平突发，剩余留给下一事件，偏移安全不重复）+ `readInitialSegment`
+  （`add` 事件读已有内容，末尾回看 2MB/500 行）+ `unlink` 清理偏移。一次追加 3 行 → 入库 3 条；突发 200 行 → 200 条。
+- **P0-2 持久化外键静默失败**：启动与迁移时幂等播种 `machines(id='default')`（SQLite/PG/MySQL 三方言），
+  文件源不再伪造不存在的 machine；失败改为**可见**（`/api/health.logPersistence`：ok/failedCount/lastError/retryInMs），
+  30s 退避且只在「由好变坏」时 warn 一次。真机症状「`/api/logs/history` 恒为 0」消除。
+
+### P1
+
+- **P1-1 参数未校验**：新增 `intParam()`，覆盖 `/api/logs/history`（limit/offset）、`/api/logs`、`startDate/endDate`、
+  `DELETE /api/logs/history` 的 `maxAgeDays`（负数不再把 cutoff 推到未来清空整表）。`limit=abc` 不再 500。
+- **P1-2 限流**：键改为 `token:<sha256 前 16 位>`（不存明文），无 token 才回退 IP；`/api/auth/token`、`/api/health`、
+  非 `/api` 静态资源**豁免**；429 补 `Retry-After` / `X-RateLimit-Limit` / `X-RateLimit-Remaining`，文案改中文。
+- **P1-3 搜索在实时模式无效**：`search`/`levelFilter` 变化 → 300ms 防抖自动请求（实时/手动都生效），
+  请求期间保留旧列表 + 顶部进度条 + 「筛选中…」；WS 推送行本地匹配；UI 明示「仅过滤最近 200 条」。
+- **P1-4 远程指标解析错位**：不再用远端 awk 猜列，把 `/proc/net/dev` 原文搬回 JS 解析；网卡名正确（过滤 tunl0/gre0/ip6tnl0），
+  `rx`/`tx` 改为 **bytes/s**（按 serverId 次数差，5 分钟 TTL，<250ms 密集采样不覆盖基线），首次为 `null`；
+  `cpu.cores` 用 `mpstat -P ALL`，无 sysstat 退化两次 `/proc/stat` 差分。
+
+### P2
+
+- **P2-1 `/api/monitor/stats` 无缓存**：TTL 3s + 单飞 + 失败 500ms 短退避 + LRU 32 键，响应体逐字节不变，
+  新增 `X-Cache: hit|miss`。实测 50 并发 **5913ms → 16ms**（热缓存）。
+- **P2-2 静态资源零压缩**：挂 `compression()`（threshold 1KB），**SSE 端点显式排除**（`/api/chat`、`/api/logs/stream`、`/ws`）——
+  SSE 被缓冲会让助手从逐字输出退化成「生成完才出现」。
+- **P2-5 远程服务器新增无校验**：`name`/`host`/`username` 必填、`port` 1–65535，400 + 字段级中文原因；
+  POST/PUT 响应均脱敏（此前 POST 会回明文 password）。
+- **P2-7 TSDB `count(*)` 全表扫**：PG 用 `pg_class.reltuples`、SQLite 用 `max(rowid)`、MySQL 用 `information_schema`；
+  `min/max` 改 `ORDER BY ts_ms LIMIT 1`；TTL 45s + 单飞 + prune 失效；新增 `estimated` 字段。实测 **5.467ms → 0.003ms**。
+- **P2-8 巡检日志无归并**：消息模板化（时间戳/UUID/十六进制/IPv4/数字 → 占位符）取指纹，首次即报、窗口内只累计，
+  下次上报带 `suppressed: N`；500 条指纹 LRU。真机 24h 的 195 条重复噪音会收成 4 条 + 计数。
+
+### P3
+
+- **P3-2 无法确认线上版本**：新增 `/api/version`（version/commit/node/startedAt/uptime），`/api/health` 追加 `version`/`commit`。
+- **P3-6 容量告警每次进页面都弹**：真凶不是组件 state，而是「恢复即遗忘」的 `pruneSnoozes`（一次坏轮询就删记录）+
+  localStorage 静默失败。改为 v2 指纹抑制层（v1 纯函数保留作迁移基线）：去掉恢复即遗忘、恶化（级别↑或 +2pp）10 分钟后可再弹、
+  记录损坏/存储不可写时降级内存、最多 20 条 LRU。
+- **P3-7 容器无 HEALTHCHECK**：`deploy.sh`（含回滚路径）/`install.sh`/`compose.offline.yml`/`load-image.sh`/`MANUAL.md` 五处补齐；
+  判据是 **status < 500 而非 200** —— 开鉴权时 `/api/health` 返回 401 属正常，判成 unhealthy 会让实例被反复重启。
+- **P3-3 可访问性**：`<html lang="zh-CN">`；settings 下 44 个表单控件补中文 `aria-label`；7 个图标按钮补 label；
+  新增会读穿 JSX 括号的扫描测试防回退。
+
+### 未修（下一版）
+
+| 编号 | 问题 | 原因 |
+|---|---|---|
+| P2-3 | 缺安全响应头、`X-Powered-By` 泄漏 | 需引入 `helmet` 并评估 CSP 对现有内联样式的影响 |
+| P2-4 | 设置写入无键白名单/类型校验 | 涉及全部设置项 schema，需要一轮专门设计 |
+| P2-6 | 错误契约不一致（HTML 400 / 英文 429） | 与 P2-3/P2-4 同批做统一错误中间件 |
+| P3-1 | 容器巡检日志不进「日志流」页面 | 需要把巡检事件接入 logs 流，与 P0-1 采集链路耦合 |
+| P3-4 | `generate-sample` 忽略 `count` | 演示用接口，优先级低 |
+| P3-5 | 顶栏 CPU 与卡片口径不同 | 两处采样时刻不同，属展示口径问题 |
+| P3-8 | 日志页无分页（固定 200 条） | 与 P1-3 同页，留待分页设计 |
+
+### 已知限制（本轮引入或暴露）
+
+- 远程采集耗时 +≈1s（`mpstat 1 1` 的 1 秒窗口；无 sysstat 时退化为 sleep 0.5s 的 `/proc/stat` 差分）。30s 调度 × 并发 16 台时需关注，建议下版改为「有 sysstat 才取逐核」。
+- `network` 数组现在返回**所有物理网卡**（此前只返回第一块）；前端按 `slice(0,2)` 消费不受影响，其它消费方需知悉。
+- 无名磁盘告警仍用 `disk:#<index>` 作为 key（`server/capacity-alerts.js:90`），两轮之间盘顺序变化会被当成新告警；需服务端改用设备序列/挂载点 hash。
+- 日志首段采集上限 2MB/500 行（挂载 10GB 历史日志时不全部入库，超出部分不丢、等下次追加继续）。
+- MySQL/Postgres 的播种 SQL 只做了形状断言（本机无实例），SQLite 路径是真实执行验证的。
+
+### 验证
+
+- 全量 **4363 通过 + 1 跳过**（195 文件）；server/client lint 0/0；build ✅
+- 新增用例 187 条（P0-1/P0-2/P1-2 共 35、P1-1/P1-3 共 28、P1-4/P2-5/P2-1 共 60、P2-7 共 24、P2-8/P3-3/P3-7 共 40、P3-6 共 48、gzip/version 5，另有既有用例修正）
+- 修复一处测试脆弱：`tests/deploy-scripts.test.ts` 把注释行里的 `docker inspect openlog` 当成命令断言，已排除注释
+
 ## v1.7.0 — 2026-11-29
 
 自 v1.6.0 起 29 个提交。三块：K8s 观测与写操作、AI Infra 的「容量/足迹」判断力与回滚正确性、

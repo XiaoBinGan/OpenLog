@@ -1289,9 +1289,236 @@ function parseRemoteLogLine(line, source, index = 0) {
   };
 }
 
+// ─── 远程指标解析（纯函数，便于拿样本直接单测）─────────────────────────────
+//
+// 243 的实测事故（P1-4）：`awk 'split($2,s,":")'` 把 /proc/net/dev 的**第二个字段**
+// 当网卡名，于是双卡 T4 机器返回 `iface:"69448299"`（那其实是累计收包字节数），
+// 前端再把累计字节当速率显示成 66.2 MB/s。而且 `cpu.cores` 永远是 []，
+// 界面上的逐核条根本不存在。
+//
+// 结论：不猜列位置。把 /proc/net/dev、mpstat、/proc/stat 的原始输出整段搬回来，
+// 用下面这些纯函数解析 —— 能直接用真机样本做回归测试，不用连 SSH。
+
+/**
+ * 容器/虚拟设备：这些出现在 /proc/net/dev 里但不是用户想看的网卡。
+ * 用完整名字匹配，而不是旧实现的 `/lo|br|tun/` 子串匹配 ——
+ * 子串匹配会把 `enlownet0` 这种真实网卡一起误杀。
+ */
+const VIRTUAL_IFACE_RE = /^(lo|lo0|tunl0|sit0|nflog|nlmon|gre\d+|gretap\d+|erspan\d+|ip_vti\d+|ip6_vti\d+|ip6tnl\d+|ip6gre\d+|docker\w*|lxcbr\d*|lxdbr\d*|br-[\w-]+|br\d+|veth\w*|virbr\d*|vnet\d+|dummy\d*|tun\d+|tap\d+|cni\d*|flannel\.\d+|cali\w*|kube\w*)$/;
+
+/** 判断是否是一块「真实网卡」（eth0 / ens33 / eno1 / enp3s0 …） */
+export function isPhysicalInterface(iface) {
+  const name = String(iface || '').trim();
+  if (!name) return false;
+  return !VIRTUAL_IFACE_RE.test(name);
+}
+
+/**
+ * 解析 /proc/net/dev 原始文本。
+ *
+ * 列序（冒号后 16 列，这里只取用得到的两个）：
+ *   rx_bytes rx_packets rx_errs rx_drop rx_fifo rx_frame rx_compressed rx_multicast
+ *   tx_bytes tx_packets tx_errs tx_drop tx_fifo tx_colls tx_carrier tx_compressed
+ * 即 rx_bytes = 第 1 个数字，tx_bytes = 第 9 个数字。
+ *
+ * @param {string} text
+ * @returns {{iface:string, rxBytes:number, txBytes:number}[]}
+ */
+export function parseProcNetDev(text) {
+  const rows = [];
+  for (const raw of String(text ?? '').split('\n')) {
+    const line = raw.trim();
+    if (!line) continue;
+    // 两行表头：`Inter-|   Receive ...` / ` face |bytes ...`
+    if (/^Inter-/.test(line) || /^face\s*\|/.test(line)) continue;
+    // 网卡名里不允许出现空白/冒号；冒号后是计数列
+    const m = line.match(/^([^:\s]+):\s*(.*)$/);
+    if (!m) continue;
+    const cols = m[2].trim().split(/\s+/).filter(Boolean);
+    if (cols.length < 9) continue;
+    const nums = cols.map(Number);
+    if (nums.some(n => !Number.isFinite(n))) continue;
+    rows.push({ iface: m[1], rxBytes: nums[0], txBytes: nums[8] });
+  }
+  return rows;
+}
+
+/**
+ * 由两次累计计数算速率（bytes/s）。
+ *
+ * - 没有基线（首次采样）→ rx/tx 为 **null**，绝不能把累计字节冒充速率；
+ * - 计数变小（网卡重置 / 机器重启 / 计数器回绕）→ 同样视为无基线，返回 null；
+ * - 网卡本次新出现（上次没有）→ null。
+ *
+ * @param {{iface:string,rxBytes:number,txBytes:number}[]|null|undefined} prev
+ * @param {{iface:string,rxBytes:number,txBytes:number}[]} cur
+ * @param {number} dtMs 两次采样的间隔（毫秒）
+ * @returns {{iface:string, rx:number|null, tx:number|null}[]}
+ */
+export function computeNetworkRates(prev, cur, dtMs) {
+  const prevList = Array.isArray(prev) ? prev : [];
+  const prevMap = new Map(prevList.map(c => [c.iface, c]));
+  const hasBaseline = prevList.length > 0 && Number.isFinite(dtMs) && dtMs > 0;
+  const perSecond = (delta) => Math.round((delta / dtMs) * 1000);
+
+  return (Array.isArray(cur) ? cur : []).map((c) => {
+    const p = prevMap.get(c.iface);
+    if (!hasBaseline || !p) return { iface: c.iface, rx: null, tx: null };
+    const dRx = c.rxBytes - p.rxBytes;
+    const dTx = c.txBytes - p.txBytes;
+    if (!Number.isFinite(dRx) || !Number.isFinite(dTx) || dRx < 0 || dTx < 0) {
+      return { iface: c.iface, rx: null, tx: null };
+    }
+    return { iface: c.iface, rx: perSecond(dRx), tx: perSecond(dTx) };
+  });
+}
+
+/**
+ * 按 serverId 保存上一次采样的累计计数，用来做差分。
+ *
+ * 为什么是服务端内存缓存：一次采样只能拿到累计值，速率必须两次；
+ * 而这个函数同时被「30s 采集器」「前端 /stats」「AI 工具」三处调用，
+ * 各自维护基线会互相踩。5 分钟没人访问的条目会被清掉，避免长期运行时无界增长
+ * （服务器删除/长时间离线都不会留下垃圾）。
+ */
+const NET_RATE_IDLE_TTL_MS = 5 * 60 * 1000;
+
+/**
+ * 两次采样间隔的下限。并发调用（采集器 + 前端 + AI 工具可能同一秒内各来一次）
+ * 会让基线被极短的间隔覆盖，速率就变成「几百毫秒的抖动」。
+ * 低于这个间隔时照常返回速率，但**不覆盖基线**，下一次自然回到正常窗口。
+ */
+const NET_RATE_MIN_BASELINE_MS = 250;
+
+export function createNetworkRateTracker({ now = () => Date.now(), idleTtlMs = NET_RATE_IDLE_TTL_MS } = {}) {
+  /** @type {Map<string, {at:number, counters:Array}>} */
+  const samples = new Map();
+
+  function prune(t) {
+    for (const [id, entry] of samples) {
+      if (!entry || t - entry.at > idleTtlMs) samples.delete(id);
+    }
+  }
+
+  return {
+    /**
+     * 记录本次计数并返回速率。counters 为空（没采到 /proc/net/dev）时不覆盖基线：
+     * 否则一次权限失败会把下一次采样也变成「首次」。
+     */
+    update(serverId, counters, { at } = {}) {
+      const t = Number.isFinite(at) ? at : now();
+      prune(t);
+      const list = Array.isArray(counters) ? counters : [];
+      if (list.length === 0) return [];
+      const prev = samples.get(serverId);
+      const dtMs = prev ? t - prev.at : 0;
+      const rates = computeNetworkRates(prev?.counters, list, dtMs);
+      if (!prev || dtMs >= NET_RATE_MIN_BASELINE_MS) {
+        samples.set(serverId, { at: t, counters: list });
+      }
+      return rates;
+    },
+    size() { return samples.size; },
+    clear() { samples.clear(); },
+    _samples: samples,
+  };
+}
+
+/** 进程内共享的速率采样表（按 serverId 分键） */
+export const networkRateTracker = createNetworkRateTracker();
+
+/** 单测用：清掉速率基线，避免用例之间互相污染 */
+export function _resetNetworkRateCache() {
+  networkRateTracker.clear();
+}
+
+/**
+ * 解析 `mpstat -P ALL 1 1` 输出 → 每核使用率数组（下标 = CPU 序号）。
+ *
+ * 输出形如（行首是时间或 `Average:`，第 2 列是 CPU 编号或 `all`）：
+ *   17:15:01     all    0.50  ...  99.50
+ *   17:15:01       0    1.20  ...  98.80
+ * 只取最后一行 %idle 换算成使用率；`all` 汇总行与非数字行直接跳过。
+ * 解析不出来就返回 []，**不填假数据**（界面显示「未采集」）。
+ */
+export function parseMpstatCores(text) {
+  const cores = [];
+  for (const raw of String(text ?? '').split('\n')) {
+    const line = raw.trim();
+    if (!line) continue;
+    const parts = line.split(/\s+/).filter(Boolean);
+    if (parts.length < 4) continue;
+    // 找到第一个纯数字列 = CPU 编号（时间列含冒号，header 列含 %，`all` 不是数字）
+    const idxPos = parts.findIndex((p, i) => i > 0 && /^\d+$/.test(p));
+    if (idxPos < 0) continue;
+    const cpuIndex = Number(parts[idxPos]);
+    const idle = parseFloat(parts[parts.length - 1]);
+    if (!Number.isInteger(cpuIndex) || !Number.isFinite(idle)) continue;
+    const usage = Math.max(0, Math.min(100, 100 - idle));
+    cores[cpuIndex] = Math.round(usage * 10) / 10;
+  }
+  // 稀疏下标（比如只给了 cpu2/cpu3）会被 filter 压紧，但顺序仍是 CPU 升序
+  return cores.filter(v => typeof v === 'number' && Number.isFinite(v));
+}
+
+/**
+ * 无 mpstat 时的退化路径：两次 /proc/stat 采样算差分。
+ * 采集脚本输出 `SNAP1:cpu0:<total>:<idle>` / `SNAP2:...` 两组行。
+ */
+export function parseProcStatSnapshots(lines) {
+  const snap1 = [];
+  const snap2 = [];
+  for (const raw of Array.isArray(lines) ? lines : String(lines ?? '').split('\n')) {
+    const m = String(raw).trim().match(/^SNAP([12]):cpu(\d+):(\d+):(\d+)$/);
+    if (!m) continue;
+    const row = { index: Number(m[2]), total: Number(m[3]), idle: Number(m[4]) };
+    if (!Number.isFinite(row.total) || !Number.isFinite(row.idle)) continue;
+    (m[1] === '1' ? snap1 : snap2).push(row);
+  }
+  return { snap1, snap2 };
+}
+
+/** 由两次 /proc/stat 累计值算每核使用率；算不出返回 [] */
+export function computeCoreUsage(snap1, snap2) {
+  if (!Array.isArray(snap1) || !Array.isArray(snap2) || snap1.length === 0) return [];
+  const prev = new Map(snap1.map(r => [r.index, r]));
+  const cores = [];
+  for (const cur of snap2) {
+    const p = prev.get(cur.index);
+    if (!p) continue;
+    const dTotal = cur.total - p.total;
+    const dIdle = cur.idle - p.idle;
+    if (!(dTotal > 0) || dIdle < 0) continue;
+    const usage = Math.max(0, Math.min(100, (1 - dIdle / dTotal) * 100));
+    cores[cur.index] = Math.round(usage * 10) / 10;
+  }
+  return cores.filter(v => typeof v === 'number' && Number.isFinite(v));
+}
+
+/**
+ * 从「BEGIN/END 包裹的原始输出」里切出区块。
+ * 远程脚本用 `NETDEV_BEGIN` / `NETDEV_END` 这类标记把多行输出整段搬回来。
+ */
+export function extractSection(lines, name) {
+  const begin = `${name}_BEGIN`;
+  const end = `${name}_END`;
+  const out = [];
+  let inside = false;
+  for (const raw of Array.isArray(lines) ? lines : String(lines ?? '').split('\n')) {
+    const line = String(raw).trim();
+    if (line === begin) { inside = true; continue; }
+    if (line === end) { inside = false; continue; }
+    if (inside) out.push(raw);
+  }
+  return out.join('\n');
+}
+
 /**
  * 获取远程服务器系统状态（完整版，含网络流量和进程）
  * 返回与 MonitorStats 接口兼容的结构
+ *
+ * 字段名保持不变：`network[].iface/rx/tx`、`cpu.cores`。
+ * **语义修正**：`rx`/`tx` 现在是速率（bytes/s），首次采样为 null。
  */
 export async function getRemoteSystemStats(id) {
   // 按需重连：连接可能因空闲回收/网络中断/进程重启而消失，直接抛错会让用户看到 500
@@ -1307,15 +1534,25 @@ export async function getRemoteSystemStats(id) {
       # 磁盘
       df -h | tail -n +2 | grep "^/" | while read line; do echo "DISK:$line"; done
 
-      # 网络流量（取第一个活跃网卡）
-      cat /proc/net/dev | awk 'NR>2 {
-        split($2,s,":"); rx=$2; ry=$10;
-        # 只取内网/公网常见网卡，排除 loopback
-        if (s[1] !~ /lo|dummy|docker|br|veth|tun|tap|virbr/) {
-          print "NET:" s[1] ":" rx ":" ry
-          exit
-        }
-      }'
+      # 每核 CPU 使用率：优先 mpstat（sysstat），没有就退化成两次 /proc/stat 差分。
+      # 采不到就不输出任何 CORE/SNAP 行 —— 上层返回 cores: []，界面显示「未采集」。
+      if command -v mpstat >/dev/null 2>&1; then
+        echo "MPSTAT_BEGIN"
+        mpstat -P ALL 1 1 2>/dev/null
+        echo "MPSTAT_END"
+      else
+        echo "PROCSTAT_BEGIN"
+        awk '/^cpu[0-9]+ /{t=0; for(i=2;i<=NF;i++) t+=$i; print "SNAP1:" $1 ":" t ":" $5}' /proc/stat 2>/dev/null
+        sleep 0.5
+        awk '/^cpu[0-9]+ /{t=0; for(i=2;i<=NF;i++) t+=$i; print "SNAP2:" $1 ":" t ":" $5}' /proc/stat 2>/dev/null
+        echo "PROCSTAT_END"
+      fi
+
+      # 网卡累计字节数：直接把 /proc/net/dev 原文搬回来，由 JS 解析列。
+      # 旧的 awk 取错了字段（把累计字节当网卡名），这里不再在远端猜列位置。
+      echo "NETDEV_BEGIN"
+      cat /proc/net/dev 2>/dev/null
+      echo "NETDEV_END"
 
       # Top 10 进程（按 CPU 排序）
       ps aux --no-headers | sort -rn -k 3 | head -10 | \
@@ -1393,16 +1630,19 @@ export async function getRemoteSystemStats(id) {
       disks.push({ name: mount, device, used: parseSize(used), total: parseSize(total), usePercent: pct });
     }
     
-    // 解析网络流量
-    const netLines = lines.filter(l => l.startsWith('NET:'));
-    const network = netLines.map(l => {
-      const parts = l.replace('NET:', '').split(':');
-      return {
-        iface: parts[0] || 'eth0',
-        rx: parseInt(parts[1]) || 0,
-        tx: parseInt(parts[2]) || 0,
-      };
-    });
+    // 解析每核使用率：mpstat 优先，/proc/stat 两次采样兜底；都拿不到就是 []（不编数据）
+    const mpstatText = extractSection(lines, 'MPSTAT');
+    let cores = parseMpstatCores(mpstatText);
+    if (cores.length === 0) {
+      const snapshots = parseProcStatSnapshots(extractSection(lines, 'PROCSTAT'));
+      cores = computeCoreUsage(snapshots.snap1, snapshots.snap2);
+    }
+
+    // 解析网络：/proc/net/dev 原始列 → 只留真实网卡 → 与上一次采样差分得到 bytes/s。
+    // 首次采样（无基线）rx/tx 是 null，前端显示「—（首次采样）」而不是 0 或累计值。
+    const netdevCounters = parseProcNetDev(extractSection(lines, 'NETDEV'))
+      .filter(row => isPhysicalInterface(row.iface));
+    const network = networkRateTracker.update(id, netdevCounters);
     
     // 解析进程列表
     const procLines = lines.filter(l => l.startsWith('PROC:'));
@@ -1454,7 +1694,8 @@ export async function getRemoteSystemStats(id) {
     });
 
     return {
-      cpu: { load: cpuLoad, cores: [] },
+      // cores 是逐核使用率；采不到就是空数组（前端显示「未采集」，不用假数据填充）
+      cpu: { load: cpuLoad, cores },
       memory: { used: memUsed, total: memTotal, free: memFree },
       disk: disks,
       network,
@@ -1541,5 +1782,14 @@ export default {
   tailRemoteFile,
   execRemoteCommand,
   getRemoteSystemStats,
+  // 远程指标解析（纯函数）+ 网络速率采样表，供单测与其它采集路径复用
+  parseProcNetDev,
+  computeNetworkRates,
+  parseMpstatCores,
+  parseProcStatSnapshots,
+  computeCoreUsage,
+  extractSection,
+  isPhysicalInterface,
+  networkRateTracker,
   searchRemoteLogs,
 };

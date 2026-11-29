@@ -15,17 +15,31 @@
  */
 
 import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { parseLogLevel } from './log-level.js';
 import { errorMessage } from './errors.js';
 
 /** 默认轮询间隔（ms）。可在设置里改，最小 2s。 */
 export const DEFAULT_INTERVAL_MS = 5000;
-/** 同一个容器同一条错误签名，多久内不重复弹框 */
+/** 旧名保留（60s）：`collectAlerts` 现在按「消息指纹」抑制，窗口见 DEFAULT_SUPPRESS_WINDOW_MS。 */
 export const DEFAULT_SIGNATURE_COOLDOWN_MS = 60 * 1000;
+/**
+ * 同一 `(容器, 消息指纹)` 再次上报的最小间隔：默认 **10 分钟**。
+ * 第一次出现立即上报，之后窗口内只累计次数，下一次上报时带上 `suppressed`。
+ */
+export const DEFAULT_SUPPRESS_WINDOW_MS = 10 * 60 * 1000;
+/**
+ * 指纹状态表上限：超过就按「最久未见」（LRU）淘汰最旧的一批。
+ * 为什么需要：容器每天都在打新的错误模板（带随机 id 的日志指纹会一直变），
+ * 长跑进程如果只增不删，Map 会无限增长（24h 实测 4 个热点模板 + 每轮新增若干）。
+ */
+export const MAX_FINGERPRINTS = 500;
 /** 单轮单容器最多推几条（其余合并成计数） */
 export const MAX_LINES_PER_CONTAINER_PER_TICK = 5;
 /** 首次发现容器时回看的时间窗（ms）——只补最近几条，避免刷历史 */
 export const FIRST_SEEN_LOOKBACK_MS = 5000;
+/** 覆盖抑制窗口的运维开关（毫秒）：`OPENLOG_LOG_WATCH_SUPPRESS_MS`；0 = 关闭抑制（每条都报）。 */
+export const SUPPRESS_WINDOW_ENV = 'OPENLOG_LOG_WATCH_SUPPRESS_MS';
 
 /**
  * 自身日志前缀：OpenLog 自己的容器不要监听自己的告警输出，否则会自激放大。
@@ -64,6 +78,110 @@ export function alertSignature(line) {
 }
 
 /**
+ * 把一条日志正文归一化成「消息模板」：动态部分全部替换成占位符。
+ *
+ * 为什么要做这一步（P2-8，243 生产实测）：
+ *   `docker logs openlog --since 24h` 里 197 条 ERROR/WARN，去掉重复后只剩 4 条 ——
+ *   因为同一条消息每次都带着不同的计数/IP/容器 id/耗时：
+ *     consul_dc_client [ERROR] agent.client: RPC failed ... 127.0.0.1:8300
+ *     consul_dc_client [ERROR] memberlist: failed to receive ... 10.0.0.5:8301
+ *   不去掉这些变化的部分，任何按「原文」做的去重都形同虚设（每个 RPC 都是新错误）。
+ *
+ * 归一化顺序有讲究：UUID 必须在「长十六进制」之前（否则 `a1b2c3d4` 段会先被替换掉），
+ * 时间戳必须在「纯数字」之前（否则 `18:35:14` 先变成 `N:N:N`）。
+ *
+ * 与 docker.js 的 `patrolErrorSignature` 同一思路「把变化的部分抹掉再比」，
+ * 但这里面对的是任意业务日志，所以规则更多、并且产出 hash 而不是可读签名。
+ */
+export function messageTemplate(line) {
+  return String(line ?? '')
+    // 带日期的时间戳：2026-10-26 18:35:14 / 2026-10-26T18:35:14.532Z / 2026/10/26 18:35:14+08:00
+    .replace(/\b\d{4}[-/]\d{2}[-/]\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?/g, '<ts>')
+    // syslog 风格：Mon Oct 26 18:35:14 2026
+    .replace(/^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+[A-Za-z]{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4}\s*/i, '<ts> ')
+    // 只有时间：18:35:14.532
+    .replace(/\b\d{2}:\d{2}:\d{2}(?:[.,]\d+)?/g, '<ts>')
+    // UUID（先于长十六进制，否则会被拆成三段）
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<uuid>')
+    // 0x 前缀十六进制（指针 / 错误码）
+    .replace(/0x[0-9a-f]+/gi, '<hex>')
+    // 裸长十六进制（docker/containerd id、trace id、hash）
+    .replace(/\b[0-9a-f]{8,}\b/gi, '<hex>')
+    // 请求 id
+    .replace(/req_[0-9a-z]+/gi, '<reqid>')
+    // IPv4[:port]
+    .replace(/\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b/g, '<ip>')
+    // 其余数字：计数 / 端口 / 耗时 / 行号 / 字节数 / `12ms` `#3` 这种紧贴字母的写法。
+    // 这里不用 \b：`12ms` 里 2 和 m 都是单词字符，没有词边界，`\b\d+\b` 会漏掉它，
+    // 于是同一条消息因为耗时不同被判成两种模板（实测踩到）。
+    .replace(/\d+(?:\.\d+)?/g, '<n>')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 300);
+}
+
+/**
+ * 消息指纹：模板的 sha1 前 16 位。
+ *
+ * 为什么用 hash 而不是直接拿模板当 key：模板最长 300 字符，500 条就是 150KB 常驻内存；
+ * hash 定长 16 字节，且日志内容（可能含密码/token）不必留在内存里。
+ */
+export function messageFingerprint(line) {
+  return createHash('sha1').update(messageTemplate(line)).digest('hex').slice(0, 16);
+}
+
+/** 抑制窗口：环境变量 > 构造参数 > 默认 10 分钟。非法值回落默认，0 表示关闭抑制。 */
+export function resolveSuppressWindowMs(env = process.env) {
+  const raw = env?.[SUPPRESS_WINDOW_ENV];
+  if (raw === undefined || raw === null || String(raw).trim() === '') return DEFAULT_SUPPRESS_WINDOW_MS;
+  return normalizeSuppressWindowMs(raw);
+}
+
+export function normalizeSuppressWindowMs(value) {
+  if (value === undefined || value === null || value === '') return DEFAULT_SUPPRESS_WINDOW_MS;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return DEFAULT_SUPPRESS_WINDOW_MS;
+  return n;
+}
+
+/**
+ * 指纹状态表。
+ *
+ * 结构：`Map<`${容器}:${fingerprint}`, { lastReportMs, suppressed, lastSeenMs }>`
+ *   - lastReportMs：上一次**真正上报**的时间（判断窗口）
+ *   - suppressed：窗口内被抑制掉的条数（下一次上报时带给前端）
+ *   - lastSeenMs：最后一次出现（LRU 淘汰依据）
+ *
+ * 为什么 key 里带容器：不同容器的同一句模板是两回事（A 容器 RPC 失败 vs B 容器
+ * 恰好也打同一句），合起来会漏报 —— 要求里明确「不同容器同模板不合并」。
+ */
+export function createSuppressionState() {
+  return { fingerprints: new Map() };
+}
+
+/** 兼容旧 state 形状：以前 Map 里直接存时间戳（number），读的时候补成记录。 */
+function suppressionEntryOf(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'number') return { lastReportMs: value, suppressed: 0, lastSeenMs: value };
+  return value;
+}
+
+/**
+ * 超出上限时按「最久未见」淘汰。
+ *
+ * 为什么是 LRU 而不是「按时间过期」：长期占着窗口的 4 个热点模板恰好是 lastSeenMs
+ * 最新的，永远不会被淘汰；而只出现一次的噪声模板会自然沉到底部先出局。
+ */
+function evictFingerprints(table, limit) {
+  const overflow = table.size - limit;
+  if (overflow <= 0) return;
+  const sorted = [...table.entries()].sort(
+    (a, b) => (suppressionEntryOf(a[1])?.lastSeenMs ?? 0) - (suppressionEntryOf(b[1])?.lastSeenMs ?? 0),
+  );
+  for (let i = 0; i < overflow; i++) table.delete(sorted[i][0]);
+}
+
+/**
  * 把 docker logs 的原始 Buffer（8 字节帧头）拆成行。
  * 与 docker.js 里 getContainerLogs 共用同一格式，但这里不复用那个函数：
  * 它固定 tail=500 且不带 since，实时监听需要增量参数。
@@ -97,47 +215,81 @@ export function demuxDockerLogBuffer(raw) {
 /**
  * 处理一批日志行 → 需要告警的事件。
  *
- * 纯函数（除传入的 state 外无副作用），方便单测：
+ * 纯函数（除传入的 state 外无副作用），方便单测。
+ *
+ * P2-8 之后的抑制策略（原来的「60s 内同签名只报一次」升级版）：
+ *   1. 指纹 = `messageTemplate()`（时间戳/数字/十六进制/UUID 全抹成占位符）的 hash；
+ *   2. key = `${容器}:${指纹}`，首次出现**立即上报**（不延迟，实时性不能丢）；
+ *   3. 窗口（默认 10 分钟）内再出现只累加 `suppressed`，不再上报；
+ *   4. 窗口过后的下一次上报把累计的 `suppressed` 带上（「同类消息已抑制 N 次」），
+ *      让人知道问题还在发生，而不是以为它自己好了。
+ *
+ * 返回值 `events` 里每条新增了两个可选字段（不影响既有字段，前端 toast 照旧读 level/content）：
+ *   - `fingerprint`：消息指纹，便于前端/日志里定位「同一条」；
+ *   - `suppressed`：本次上报之前被抑制掉的同类条数（首次出现为 0）。
+ *
  * @param {Array<{timestamp:string, line:string}>} lines
- * @param {object} state 每个容器独占的状态：{ sigCooldown: Map<string, number> }
+ * @param {object} state 指纹状态；`createSuppressionState()` 产物，跨容器共享
  * @param {object} [opts]
  * @param {string[]} [opts.levels] 命中哪些等级算异常
  * @param {number} [opts.now]
- * @param {number} [opts.cooldownMs]
+ * @param {string} [opts.container] 容器标识（参与指纹 key，避免跨容器合并）
+ * @param {number} [opts.suppressWindowMs] 抑制窗口（ms）；兼容旧名 `cooldownMs`
+ * @param {number} [opts.maxFingerprints] 状态表上限，默认 MAX_FINGERPRINTS
  * @returns {{ events: Array, dropped: number }}
  */
 export function collectAlerts(lines, state, opts = {}) {
   const levels = opts.levels || ['ERROR', 'FATAL'];
   const now = opts.now ?? Date.now();
-  const cooldownMs = opts.cooldownMs ?? DEFAULT_SIGNATURE_COOLDOWN_MS;
-  const cooldown = state.sigCooldown || (state.sigCooldown = new Map());
+  const windowMs = normalizeSuppressWindowMs(opts.suppressWindowMs ?? opts.cooldownMs);
+  const maxFingerprints = Math.max(1, Number(opts.maxFingerprints) || MAX_FINGERPRINTS);
+  const containerKey = opts.container ? String(opts.container) : '';
+  // 兼容旧 state：以前只有 `state.sigCooldown`（同一条信息按容器分开存）。
+  // 现在它就是这张指纹表本身（同一个 Map 引用），老测试/老调用方读 size 仍然成立。
+  const table = state.fingerprints
+    || state.sigCooldown
+    || (state.fingerprints = state.sigCooldown = new Map());
 
   const events = [];
+  const wanted = levels.map(l => String(l).toUpperCase());
   let dropped = 0;
 
   for (const { timestamp, line } of lines || []) {
-    // ????????????????? ? ????? ? ?????????
+    // 跳过 OpenLog 自己的告警输出，否则会自激放大
     if (isSelfLogLine(line)) continue;
     const { level, content } = parseLogLevel(line);
-    const wanted = levels.map(l => String(l).toUpperCase());
     if (!wanted.includes(level)) continue;
 
-    const sig = alertSignature(content || line);
-    const last = cooldown.get(sig);
-    if (last !== undefined && now - last < cooldownMs) {
+    const text = content || line;
+    const fingerprint = messageFingerprint(text);
+    const key = `${containerKey}\u0000${fingerprint}`;
+    const prev = suppressionEntryOf(table.get(key));
+
+    if (prev && now - prev.lastReportMs < windowMs) {
+      // 窗口内：只累计，不打扰用户；同时刷新 lastSeenMs 供 LRU 使用
+      prev.suppressed += 1;
+      prev.lastSeenMs = now;
+      table.set(key, prev);
       dropped += 1;
       continue;
     }
-    cooldown.set(sig, now);
-    events.push({ level, line, content: content || line, signature: sig, timestamp });
+
+    const suppressedBefore = prev ? prev.suppressed : 0;
+    table.set(key, { lastReportMs: now, suppressed: 0, lastSeenMs: now });
+    events.push({
+      level,
+      line,
+      content: text,
+      signature: alertSignature(text), // 人可读模板，保留给日志/排障
+      fingerprint,                     // 新增（可选）：消息指纹
+      suppressed: suppressedBefore,    // 新增（可选）：本次之前被抑制的同类条数
+      timestamp,
+    });
   }
 
-  // 顺带清理过期签名，防止 Map 无限增长
-  if (cooldown.size > 500) {
-    for (const [sig, ts] of cooldown) {
-      if (now - ts > cooldownMs) cooldown.delete(sig);
-    }
-  }
+  // 上限保护放循环外：一轮里最多几千行，最后统一淘汰一次比每行排序便宜得多
+  evictFingerprints(table, maxFingerprints);
+
   return { events, dropped };
 }
 
@@ -150,25 +302,44 @@ export function collectAlerts(lines, state, opts = {}) {
  *   onAlert: (alert) => void
  */
 export class ContainerLogWatcher {
-  constructor({ listRunningSources, fetchLogs, onAlert, onError, intervalMs = DEFAULT_INTERVAL_MS, levels = ['ERROR', 'FATAL'], cooldownMs = DEFAULT_SIGNATURE_COOLDOWN_MS }) {
+  constructor({ listRunningSources, fetchLogs, onAlert, onError, intervalMs = DEFAULT_INTERVAL_MS, levels = ['ERROR', 'FATAL'], suppressWindowMs, cooldownMs, clock }) {
     this.listRunningSources = listRunningSources;
     this.fetchLogs = fetchLogs;
     this.onAlert = onAlert || (() => {});
     this.onError = onError || (() => {});
     this.intervalMs = Math.max(2000, Number(intervalMs) || DEFAULT_INTERVAL_MS);
     this.levels = levels;
-    this.cooldownMs = cooldownMs;
+    /**
+     * 抑制窗口：构造参数 > `OPENLOG_LOG_WATCH_SUPPRESS_MS` 环境变量 > 默认 10 分钟。
+     * `cooldownMs` 是旧参数名，保留兼容（老调用方/老配置不必改）。
+     */
+    this.suppressWindowMs = normalizeSuppressWindowMs(
+      suppressWindowMs ?? cooldownMs ?? resolveSuppressWindowMs(),
+    );
+    /** @deprecated 旧字段名，仅用于日志/兼容读取 */
+    this.cooldownMs = this.suppressWindowMs;
+    /**
+     * 指纹状态表（跨容器共享，key 里带容器，所以不会互相合并）。
+     * 放在 watcher 上而不是每容器一份：上限 500 是全进程的上限，
+     * 每容器一份时 1000 个容器 = 50 万条目，长跑必炸。
+     */
+    this.suppression = createSuppressionState();
+    /** 时钟注入（测试用）：默认系统时间；tick 内部所有时间都走它，便于精确测窗口 */
+    this.clock = typeof clock === 'function' ? clock : () => Date.now();
     this.timer = null;
     this.running = false;
     /** 防重入标记：上一轮还没跑完时跳过这一轮 */
     this.busy = false;
     /** 上一轮耗时（ms），用于间隔自适应 */
     this.lastTickMs = 0;
-    /** key `${sourceId}:${containerId}` → { sinceMs, state } */
+    /** key `${sourceId}:${containerId}` → { sinceMs } */
     this.checkpoints = new Map();
   }
 
   get isRunning() { return this.running; }
+
+  /** 当前指纹表大小（观测用；正常情况下应该稳定在热点模板数量附近，而不是一直涨） */
+  get fingerprintCount() { return this.suppression.fingerprints.size; }
 
   start() {
     if (this.running) return;
@@ -190,18 +361,20 @@ export class ContainerLogWatcher {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
     this.checkpoints.clear();
+    // 故意不清 suppression：开关实时提醒（stop → start）不该让用户重新挨一轮同样的弹窗。
+    // 表本身有 MAX_FINGERPRINTS 上限，不会因为不清而膨胀。
   }
 
   /** 单轮扫描（测试里直接调用；定时器侧已做防重入判断） */
   async tick() {
     if (!this.running) return;
     this.busy = true;
-    const startedAt = Date.now();
+    const startedAt = this.clock();
     try {
       await this._tickBody(startedAt);
     } finally {
       this.busy = false;
-      this.lastTickMs = Date.now() - startedAt;
+      this.lastTickMs = this.clock() - startedAt;
       if (this.lastTickMs > this.intervalMs * 1.5) {
         // 采集比间隔还慢：把间隔自适应放宽，避免持续堆积（1000 台场景必需）
         this.intervalMs = Math.min(Math.round(this.lastTickMs * 2), 60_000);
@@ -236,7 +409,9 @@ export class ContainerLogWatcher {
         let cp = this.checkpoints.get(key);
         if (!cp) {
           // 首次发现：只看最近几秒，避免把历史错误一次性弹出来
-          cp = { sinceMs: now - FIRST_SEEN_LOOKBACK_MS, state: { sigCooldown: new Map() } };
+          // 注意：指纹表不放在 checkpoint 里 —— 容器重启/消失时 checkpoint 会被删掉，
+          // 但「这条错误刚刚报过」的记忆不该跟着丢（否则容器每重启一次就重弹一遍）。
+          cp = { sinceMs: now - FIRST_SEEN_LOOKBACK_MS };
           this.checkpoints.set(key, cp);
         }
         try {
@@ -245,14 +420,20 @@ export class ContainerLogWatcher {
           const lines = demuxDockerLogBuffer(raw);
           if (lines.length > 0) {
             cp.sinceMs = now;
-            const { events, dropped } = collectAlerts(lines, cp.state, {
+            const { events, dropped } = collectAlerts(lines, this.suppression, {
               levels: this.levels,
               now,
-              cooldownMs: this.cooldownMs,
+              // key 里带容器：不同容器的同一句模板各自独立计数
+              container: key,
+              suppressWindowMs: this.suppressWindowMs,
             });
             if (events.length > 0 || dropped > 0) {
               const shown = events.slice(0, MAX_LINES_PER_CONTAINER_PER_TICK);
-              for (const ev of shown) {
+              shown.forEach((ev, i) => {
+                // suppressed 的含义（既有字段，形状不变，只是算得更全）：
+                //   本条指纹在窗口内被抑制的同类条数（ev.suppressed）
+                // + 本轮因为「单容器最多 5 条」没推出去的条数
+                // + 本轮全局被抑制的重复条数（只挂在最后一条上，避免每条都重复计一遍）
                 this.onAlert({
                   sourceId: source.sourceId,
                   sourceName: source.sourceName,
@@ -262,9 +443,13 @@ export class ContainerLogWatcher {
                   line: ev.line,
                   content: ev.content,
                   timestamp: ev.timestamp,
-                  suppressed: events.length - shown.length + dropped,
+                  suppressed: (ev.suppressed || 0)
+                    + (events.length - shown.length)
+                    + (i === shown.length - 1 ? dropped : 0),
+                  // 新增（可选）字段：消息指纹，便于前端/日志把同类告警串起来
+                  fingerprint: ev.fingerprint,
                 });
-              }
+              });
             }
           }
         } catch (err) {

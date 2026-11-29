@@ -54,7 +54,7 @@ function DockerSourceCard({
       {/* Header */}
       <div className="flex items-center gap-3 px-4 py-3 border-b border-dark-800">
         <div className={`w-2 h-2 rounded-full flex-shrink-0 ${ds.enabled ? 'bg-blue-400' : 'bg-dark-600'}`} />
-        <input
+        <input aria-label="Docker 数据源名称"
           type="text"
           value={ds.name}
           onChange={e => updateDs({ name: e.target.value })}
@@ -78,6 +78,7 @@ function DockerSourceCard({
           />
           {count > 1 && (
             <button
+              aria-label={`删除 Docker 数据源 ${ds.name || idx + 1}`}
               onClick={() => remove(idx)}
               className="p-1 rounded text-dark-600 hover:text-red-400 hover:bg-red-500/10 transition-colors"
             >
@@ -152,7 +153,7 @@ function DockerSourceCard({
         {ds.socketPath && (
           <div className="flex items-center gap-2">
             <span className="text-xs text-dark-500">Socket:</span>
-            <input
+            <input aria-label="Docker Socket 路径"
               type="text"
               value={ds.socketPath}
               onChange={e => updateDs({ socketPath: e.target.value })}
@@ -184,12 +185,13 @@ function DockerSourceCard({
               <span key={li} className="inline-flex items-center gap-1 px-2 py-0.5 bg-dark-800/60 border border-dark-700/50 rounded text-xs text-dark-300">
                 {lp}
                 <button
+                  aria-label={`删除日志路径 ${lp}`}
                   onClick={() => updateDs({ logPaths: (ds.logPaths || []).filter((_: string, fi: number) => fi !== li) })}
                   className="text-dark-500 hover:text-red-400"
                 >×</button>
               </span>
             ))}
-            <input
+            <input aria-label="容器内日志路径（回车添加）"
               type="text"
               placeholder="输入路径按回车添加..."
               className="flex-1 min-w-[160px] px-2.5 py-1 bg-dark-800/60 border border-dark-700/50 rounded text-xs text-dark-200 placeholder-dark-600 focus:outline-none focus:border-blue-500/50"

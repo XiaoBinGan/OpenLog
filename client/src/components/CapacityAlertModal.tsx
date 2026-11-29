@@ -2,10 +2,13 @@
  * CapacityAlertModal —— 容量告警强制确认框（内存 > 90% / 磁盘 > 80%）。
  *
  * 行为约束（来自需求原文）：
- *   · **持续展示在屏幕上**：没有倒计时、没有自动关闭、点遮罩不关、Esc 不关。
- *     只有「我知道了」这一个出口。
- *   · **关闭后 1 小时内不显示**：按告警 key 记在 localStorage，刷新页面也有效。
- *   · **未处理继续弹**：1 小时到点后，只要服务端仍报超标，就重新弹出来。
+ *   · **持续展示在屏幕上**：没有倒计时、没有自动关闭、点遮罩不关。
+ *     出口是「我知道了」/「稍后提醒」，以及键盘 Esc（P3-6 新增，避免焦点困死）。
+ *   · **关闭后一段时间内不弹**：按告警**指纹**记在 localStorage（见 utils/capacityAlert.ts v2），
+ *     刷新页面、SPA 内跳页、组件重挂都不会重新弹。
+ *   · **未处理继续弹**：snooze 到点后，只要服务端仍报超标，就重新弹出来。
+ *   · **恶化才提前弹**：warn 升级 critical、或百分比再涨 ≥2pp 时允许再弹一次，
+ *     但同一 kind+阈值 至少间隔 10 分钟，防抖动刷屏。
  *
  * 为什么不用 toast：toast 2 秒就没了。用户正在看别的页面，抬头时早消失了 ——
  * 磁盘要满这种事不能靠"刚好看见"。所以这里做成阻塞式遮罩。
@@ -17,106 +20,180 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, HardDrive, MemoryStick, ShieldAlert } from 'lucide-react';
 import { apiFetch } from '../api/client';
 import {
-  loadSnoozesFromStorage,
-  saveSnoozesToStorage,
-  visibleAlerts,
-  snoozeAlerts,
-  pruneSnoozes,
-  snoozeRemainingMinutes,
-  hasCritical,
   DEFAULT_SNOOZE_MINUTES,
+  MIN_REPEAT_MINUTES,
+  hasCritical,
+  loadSnoozeStore,
+  pruneStore,
+  recordAlerts,
+  remainingMinutesFor,
+  saveSnoozeStore,
+  visibleAlertsV2,
   type CapacityAlert,
+  type SnoozeStore,
 } from '../utils/capacityAlert';
 
 /** 轮询间隔：60 秒。告警是"分钟级"的事，不需要 5 秒一次把机器查出火。 */
 const POLL_MS = 60_000;
+/** 每秒重算一次"抑制是否到期 / 是不是又恶化了"，不然要等下一轮轮询才重弹。 */
+const TICK_MS = 1_000;
 
 interface MonitorStatsLite {
   capacityAlerts?: CapacityAlert[];
   capacitySnoozeMinutes?: number;
 }
 
-export default function CapacityAlertModal() {
-  const [alerts, setAlerts] = useState<CapacityAlert[]>([]);
-  const [snoozes, setSnoozes] = useState(() => loadSnoozesFromStorage());
-  const [snoozeMinutes, setSnoozeMinutes] = useState(DEFAULT_SNOOZE_MINUTES);
-  const [loaded, setLoaded] = useState(false);
-  // 每秒重算一次"抑制是否到期"：到点就自动弹出来，不需要等下一轮轮询
-  const [, forceTick] = useState(0);
-  const mountedRef = useRef(true);
+/**
+ * props 全部可选 —— Layout 里是 `<CapacityAlertModal />`（零参数），
+ * 调用方契约不变；需要时可以由宿主注入数据或接管关闭动作。
+ */
+export interface CapacityAlertModalProps {
+  /** 由调用方直接给告警（给了就不再轮询 /api/monitor/stats） */
+  capacityAlerts?: CapacityAlert[];
+  /** snooze 时长（分钟），默认取服务端 capacitySnoozeMinutes，再退回 60 */
+  capacitySnoozeMinutes?: number;
+  /** 点了「我知道了」或按了 Esc */
+  onAcknowledge?: (alerts: CapacityAlert[]) => void;
+  /** 点了「稍后提醒」；until 是抑制到期时间戳 */
+  onSnooze?: (alerts: CapacityAlert[], until: number) => void;
+  /** 关掉内置轮询（宿主自己供给数据时用） */
+  autoPoll?: boolean;
+}
 
+function isValidAlert(a: unknown): a is CapacityAlert {
+  const x = a as CapacityAlert | null;
+  return !!x && typeof x.key === 'string' && x.key.length > 0;
+}
+
+function normalizeMinutes(value: unknown): number {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : DEFAULT_SNOOZE_MINUTES;
+}
+
+export default function CapacityAlertModal({
+  capacityAlerts,
+  capacitySnoozeMinutes,
+  onAcknowledge,
+  onSnooze,
+  autoPoll = true,
+}: CapacityAlertModalProps = {}) {
+  const controlled = Array.isArray(capacityAlerts);
+  const [polledAlerts, setPolledAlerts] = useState<CapacityAlert[]>([]);
+  const [serverSnoozeMinutes, setServerSnoozeMinutes] = useState(DEFAULT_SNOOZE_MINUTES);
+  const [polledReady, setPolledReady] = useState(false);
+  // 抑制表：从 localStorage 初始化 —— **不是**组件 state 独占，
+  // 所以页面跳转 / 组件重挂 / 刷新都不会把"关过了"这件事弄丢。
+  const [store, setStore] = useState<SnoozeStore>(() => loadSnoozeStore());
+  // 当前时间做成 state：每秒推进一次，抑制到期 / 继续恶化才能即时重算
+  const [now, setNow] = useState(() => Date.now());
+  const ackRef = useRef<HTMLButtonElement>(null);
+
+  // ── 拉数据（只在宿主没注入时） ────────────────────────────
   useEffect(() => {
-    mountedRef.current = true;
-    return () => { mountedRef.current = false; };
-  }, []);
+    if (!autoPoll || controlled) return undefined;
+    let cancelled = false;
 
-  const poll = useCallback(async () => {
-    try {
-      const data = await apiFetch<MonitorStatsLite>('/api/monitor/stats');
-      if (!mountedRef.current) return;
-      const list = Array.isArray(data?.capacityAlerts) ? data.capacityAlerts : [];
-      setAlerts(list);
-      setSnoozeMinutes(
-        Number(data?.capacitySnoozeMinutes) > 0
-          ? Number(data.capacitySnoozeMinutes)
-          : DEFAULT_SNOOZE_MINUTES,
-      );
-      setLoaded(true);
+    const poll = async () => {
+      try {
+        const data = await apiFetch<MonitorStatsLite>('/api/monitor/stats');
+        if (cancelled) return;
+        const list = (Array.isArray(data?.capacityAlerts) ? data.capacityAlerts : []).filter(isValidAlert);
+        setPolledAlerts(list);
+        setServerSnoozeMinutes(normalizeMinutes(data?.capacitySnoozeMinutes));
+        setPolledReady(true);
 
-      // 恢复即遗忘：已经不超标的 key 必须清掉关闭时间戳，
-      // 否则下次再超标时会因为"1 小时内关过"而不提醒 —— 那是新的一次故障。
-      setSnoozes((prev) => {
-        const next = pruneSnoozes(prev, list.map((a) => a.key));
-        if (JSON.stringify(next) !== JSON.stringify(prev)) saveSnoozesToStorage(next);
-        return next;
-      });
-    } catch {
-      // 拉不到数据就保持现状：不要因为一次网络抖动把已经弹出来的告警收掉
-    }
-  }, []);
+        // 只做**时间**清理（过期记录），绝不因为"这一轮没这条告警"就删记录 ——
+        // v1 的"恢复即遗忘"会让一次坏轮询把 snooze 抹掉，用户又被弹一遍。
+        setStore((prev) => {
+          const next = pruneStore(prev);
+          const changed = JSON.stringify(next.records) !== JSON.stringify(prev.records);
+          if (changed) saveSnoozeStore(next);
+          return changed ? next : prev;
+        });
+      } catch {
+        // 拉不到数据就保持现状：不要因为一次网络抖动把已经弹出来的告警收掉
+      }
+    };
 
-  useEffect(() => {
     void poll();
     const id = setInterval(() => { void poll(); }, POLL_MS);
-    return () => clearInterval(id);
-  }, [poll]);
+    return () => { cancelled = true; clearInterval(id); };
+  }, [autoPoll, controlled]);
 
-  // 抑制到点时立刻重弹（否则用户要等最多 60 秒的下一轮轮询）
+  // 每秒重算「抑制到期 / 恶化」：到点立刻弹，不必等下一轮轮询
   useEffect(() => {
-    const id = setInterval(() => forceTick((n) => n + 1), 1000);
+    const id = setInterval(() => setNow(Date.now()), TICK_MS);
     return () => clearInterval(id);
   }, []);
 
+  const alerts = controlled ? capacityAlerts : polledAlerts;
+  const loaded = controlled || polledReady;
+  const snoozeMinutes = normalizeMinutes(capacitySnoozeMinutes ?? serverSnoozeMinutes);
+
   const visible = useMemo(
-    () => visibleAlerts(alerts, snoozes, Date.now(), snoozeMinutes),
-    [alerts, snoozes, snoozeMinutes],
+    () => visibleAlertsV2(alerts, store, now),
+    [alerts, store, now],
   );
 
-  const handleAcknowledge = () => {
-    const keys = visible.map((a) => a.key);
-    if (keys.length === 0) return;
-    const next = snoozeAlerts(keys, snoozes, Date.now());
-    setSnoozes(next);
-    saveSnoozesToStorage(next);
-  };
+  /** 关闭（所有出口都走这里，保证一定写 snooze） */
+  const dismiss = useCallback((via: 'ack' | 'snooze') => {
+    // 用"用户此刻看见的那批"写指纹，避免 tick 之间算法漂移
+    const targets = visible;
+    if (targets.length === 0) return;
+    const at = Date.now();
+    const next = recordAlerts(targets, store, at, snoozeMinutes);
+    setStore(next);
+    saveSnoozeStore(next);
+    const until = at + snoozeMinutes * 60_000;
+    if (via === 'snooze') onSnooze?.(targets, until);
+    else onAcknowledge?.(targets);
+  }, [visible, store, snoozeMinutes, onAcknowledge, onSnooze]);
+
+  const open = loaded && visible.length > 0;
+
+  // 最新一次 dismiss 的引用：键盘监听只订阅一次，不用每秒重绑
+  const dismissRef = useRef<(via: 'ack' | 'snooze') => void>(() => {});
+  dismissRef.current = dismiss;
+
+  // Esc 关闭：弹窗是阻塞式的，但**不能**把用户困在这里
+  useEffect(() => {
+    if (!open) return undefined;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' || e.key === 'Esc') {
+        e.preventDefault();
+        dismissRef.current('ack');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open]);
+
+  // 打开时把焦点放到主按钮上（而不是锁死焦点）：Tab 仍可移动，Esc 一定可用
+  useEffect(() => {
+    if (!open) return;
+    ackRef.current?.focus({ preventScroll: true });
+  }, [open]);
+
+  if (!open) return null;
 
   const critical = hasCritical(visible);
-  const remaining = visible.length > 0
-    ? Math.min(...visible.map((a) => snoozeRemainingMinutes(a.key, snoozes, Date.now(), snoozeMinutes)))
-    : 0;
-
-  if (!loaded || visible.length === 0) return null;
+  const remainingList = visible
+    .map((a) => remainingMinutesFor(a, store, now))
+    .filter((m) => m > 0);
+  const remaining = remainingList.length > 0 ? Math.min(...remainingList) : 0;
 
   return (
     /*
      * 遮罩层：z-index 高于通知中心(50)与 AI 分析浮层，确保在最上面。
-     * **没有 onClick 关闭** —— 这是刻意的：点外面关不掉，只能点按钮。
+     * **没有 onClick 关闭** —— 点外面不会误关（那可能是用户想点下面的按钮），
+     * 但 Esc 可以关，且关闭一定会写 snooze。
      */
     <div
       className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
       role="alertdialog"
       aria-modal="true"
       aria-labelledby="capacity-alert-title"
+      data-testid="capacity-alert-modal"
     >
       <div
         className={`w-full max-w-lg rounded-2xl border shadow-2xl overflow-hidden ${
@@ -149,6 +226,7 @@ export default function CapacityAlertModal() {
           {visible.map((a) => (
             <div
               key={a.key}
+              data-testid="capacity-alert-item"
               className="flex items-start gap-2.5 rounded-xl border border-dark-700/70 bg-dark-800/50 px-3 py-2.5"
             >
               <div className="flex-shrink-0 w-7 h-7 rounded-lg bg-dark-700/60 flex items-center justify-center text-dark-300">
@@ -176,22 +254,35 @@ export default function CapacityAlertModal() {
           ))}
         </div>
 
-        {/* 操作区 */}
+        {/* 操作区：两个出口都写 snooze，「稍后提醒」不会变成"这次先算了" */}
         <div className="px-5 pb-5 pt-2">
-          <button
-            type="button"
-            onClick={handleAcknowledge}
-            className={`w-full h-10 rounded-xl text-sm font-medium transition-colors ${
-              critical
-                ? 'bg-red-500/90 hover:bg-red-500 text-white'
-                : 'bg-amber-500/90 hover:bg-amber-500 text-dark-950'
-            }`}
-          >
-            我知道了
-          </button>
+          <div className="flex gap-2">
+            <button
+              ref={ackRef}
+              type="button"
+              onClick={() => dismiss('ack')}
+              data-testid="capacity-alert-ack"
+              className={`flex-1 h-10 rounded-xl text-sm font-medium transition-colors ${
+                critical
+                  ? 'bg-red-500/90 hover:bg-red-500 text-white'
+                  : 'bg-amber-500/90 hover:bg-amber-500 text-dark-950'
+              }`}
+            >
+              我知道了
+            </button>
+            <button
+              type="button"
+              onClick={() => dismiss('snooze')}
+              data-testid="capacity-alert-snooze"
+              className="h-10 px-4 rounded-xl text-sm font-medium border border-dark-600 text-dark-300 hover:text-dark-100 hover:border-dark-500 transition-colors"
+            >
+              稍后提醒
+            </button>
+          </div>
           <p className="mt-2 text-center text-[11px] text-dark-600">
             关闭后 {snoozeMinutes} 分钟内不再弹出；若届时仍未恢复会再次提醒
             {remaining > 0 ? `（当前 ${remaining} 分钟后到期）` : ''}
+            ；持续恶化（如告警升级）至少间隔 {MIN_REPEAT_MINUTES} 分钟再提醒。按 Esc 也可关闭
           </p>
         </div>
       </div>

@@ -43,7 +43,7 @@ function LogSettingsSection({ logPath, watchFiles, refreshInterval, onPatch, onD
       <div className="space-y-4">
         <div>
           <label className="block text-sm text-dark-400 mb-2">日志目录</label>
-          <input
+          <input aria-label="日志目录"
             type="text"
             value={logPath}
             onChange={e => patch({ logPath: e.target.value })}
@@ -68,7 +68,7 @@ function LogSettingsSection({ logPath, watchFiles, refreshInterval, onPatch, onD
 
         <div>
           <label className="block text-sm text-dark-400 mb-2">监控文件模式</label>
-          <input
+          <input aria-label="监控文件模式"
             type="text"
             value={watchFiles}
             onChange={e => patch({ watchFiles: e.target.value })}
@@ -80,7 +80,7 @@ function LogSettingsSection({ logPath, watchFiles, refreshInterval, onPatch, onD
 
         <div>
           <label className="block text-sm text-dark-400 mb-2">监控刷新间隔</label>
-          <select
+          <select aria-label="日志监控刷新间隔"
             value={refreshInterval}
             onChange={e => patch({ refreshInterval: e.target.value })}
             className="w-full px-4 py-2.5 bg-dark-900 border border-dark-800 rounded-lg text-dark-200 focus:outline-none focus:border-accent-500"

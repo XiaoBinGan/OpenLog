@@ -1,3 +1,7 @@
+/* eslint-disable react-refresh/only-export-components --
+   格式化 helper（formatBytes / formatRate / netRateForHistory）必须导出：
+   「null 速率显示成 66.2 MB/s」这类错只在渲染结果里看得出来，测试要直接断言它们。
+   本文件不是 HMR 边界。 */
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import { usePolling } from '../utils/usePolling';
 import { 
@@ -28,6 +32,41 @@ import DbSection from '../components/monitor/DbSection';
 import DatasourceSection from '../components/monitor/DatasourceSection';
 import TsdbSection from '../components/monitor/TsdbSection';
 import type { MonitorStats, MonitorHistory } from '../types';
+
+// ─── 格式化 helpers（模块级：便于用单测锁住「null 速率不能显示成 0」的语义）─────
+//
+// P1-4 的根因之一在前端：远程第一次采样只有累计字节、没有速率基线，
+// 后端现在返回 `rx: null`；旧代码直接 formatBytes(net.rx) 把 null 当 0 处理，
+// 于是 69448299 这种累计值被当成「66.2 MB/s 的实时下行」。
+
+export const formatBytes = (bytes: number) => {
+  if (!bytes || bytes === 0 || isNaN(bytes)) return '0 B';
+  const k = 1024;
+  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+};
+
+/**
+ * 速率显示（bytes/s）。
+ *
+ * `rx: null` 表示「还没有速率基线（首次采样）」，必须显示「—（首次采样）」：
+ * 既不能显示 0（看起来像没流量），也不能把累计字节当速率。
+ * 单位换算只在确认是有限数字之后才做。
+ */
+export const formatRate = (bytesPerSec: number | null | undefined) => {
+  if (bytesPerSec === null || bytesPerSec === undefined) return '—（首次采样）';
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec < 0) return '—';
+  return `${formatBytes(bytesPerSec)}/s`;
+};
+
+/** 历史曲线里的网络值：未知速率记 0（曲线不画 NaN），已知就是 rx+tx 的 bytes/s */
+export const netRateForHistory = (net: { rx?: number | null; tx?: number | null } | undefined) => {
+  if (!net) return 0;
+  const rx = typeof net.rx === 'number' && Number.isFinite(net.rx) ? net.rx : 0;
+  const tx = typeof net.tx === 'number' && Number.isFinite(net.tx) ? net.tx : 0;
+  return rx + tx;
+};
 
 // ─── Panel drag-and-drop system ───────────────────────────────────────────
 
@@ -264,7 +303,8 @@ export default function Monitor() {
               cpu: data.cpu?.load ?? 0,
               memory: memPct,
               disk: data.disk?.[0]?.usePercent ?? 0,
-              network: Array.isArray(data.network) && data.network[0] ? (data.network[0].rx + data.network[0].tx) : 0,
+              // rx/tx 是速率（bytes/s），首次采样为 null → 记 0，不做 null 相加
+              network: netRateForHistory(data.network?.[0] as { rx?: number | null; tx?: number | null } | undefined),
               gpuUtil,
             }];
             return next.slice(-60);
@@ -307,14 +347,6 @@ export default function Monitor() {
 
   // 自动刷新（页面隐藏时暂停，切回来立刻补一次）
   usePolling(fetchData, 5000, [fetchData]);
-
-  const formatBytes = (bytes: number) => {
-    if (!bytes || bytes === 0 || isNaN(bytes)) return '0 B';
-    const k = 1024;
-    const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
-    return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
-  };
 
   const formatNumber = (num: number) => {
     if (num >= 1000000000) return (num / 1000000000).toFixed(1) + 'G';
@@ -360,21 +392,26 @@ export default function Monitor() {
               </span>
             </div>
             
-            {/* CPU Cores - only for local */}
-            {!isRemote && stats?.cpu?.cores && stats.cpu.cores.length > 0 && (
+            {/* CPU Cores —— 本机与远程都显示；远程采集不到时明确写「未采集」，
+                之前远程这里直接不渲染，用户看到的是「单核永远空白」的假象 */}
+            {stats?.cpu?.cores && stats.cpu.cores.length > 0 ? (
               <div className="grid grid-cols-4 md:grid-cols-8 gap-2 mb-4">
                 {stats.cpu.cores.map((load, idx) => (
                   <div key={idx} className="text-center">
                     <div className="h-16 bg-dark-900 rounded-lg relative overflow-hidden">
                       <div 
                         className="absolute bottom-0 left-0 right-0 bg-gradient-to-t from-accent-600 to-accent-400 transition-all duration-500"
-                        style={{ height: `${load}%` }}
+                        style={{ height: `${Math.max(0, Math.min(100, Number(load) || 0))}%` }}
                       />
                     </div>
                     <div className="text-xs text-dark-500 mt-1">#{idx + 1}</div>
-                    <div className="text-xs font-medium">{load.toFixed(0)}%</div>
+                    <div className="text-xs font-medium">{(Number(load) || 0).toFixed(0)}%</div>
                   </div>
                 ))}
+              </div>
+            ) : (
+              <div className="text-xs text-dark-500 mb-4">
+                每核使用率未采集{isRemote ? '（远程需安装 sysstat/mpstat，或缺少 /proc/stat 读权限）' : ''}
               </div>
             )}
             
@@ -609,14 +646,14 @@ export default function Monitor() {
                   <div className="flex justify-between">
                     <div>
                       <div className="text-xs text-dark-500">下载</div>
-                      <div className="text-lg font-semibold text-green-400">
-                        {formatBytes(net.rx)}/s
+                      <div className={`text-lg font-semibold ${typeof net.rx === 'number' ? 'text-green-400' : 'text-dark-500'}`}>
+                        {formatRate(net.rx as number | null | undefined)}
                       </div>
                     </div>
                     <div>
                       <div className="text-xs text-dark-500">上传</div>
-                      <div className="text-lg font-semibold text-blue-400">
-                        {formatBytes(net.tx)}/s
+                      <div className={`text-lg font-semibold ${typeof net.tx === 'number' ? 'text-blue-400' : 'text-dark-500'}`}>
+                        {formatRate(net.tx as number | null | undefined)}
                       </div>
                     </div>
                   </div>

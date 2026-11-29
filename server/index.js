@@ -8,6 +8,8 @@ import express from 'express';
 import { errorMessage, isTransientNetworkError } from './errors.js';
 import { isImageUnsupportedError, setCachedVisionSupport } from './vision-probe.js';
 import cors from 'cors';
+import compression from 'compression';
+import { APP_VERSION, APP_COMMIT, shouldCompress } from './runtime-info.js';
 import { createServer } from 'http';
 import { WebSocketServer } from 'ws';
 import crypto from 'crypto';
@@ -53,7 +55,7 @@ import { AGENT_TOOL_NAMES, executeAgentTool } from './agent-tools.js';
 import createAuthRouter from './routes/auth.js';
 import { isLoopbackAddress } from './security/loopback.js';
 import { migrateWatchSourceFields } from './settings-migrations.js';
-import { initDb, getDb, getDbType, getDbInfo, getRawDb, getSqlitePath, getKv, setKv, insertLogRecord, getAlertConfig, closeDb, pruneOldRecords, checkpoint, ensureBuiltinSkills, isDbReady, setSlowQuerySink } from './db/index.js';
+import { initDb, getDb, getDbType, getDbInfo, getRawDb, getSqlitePath, getKv, setKv, insertLogRecord, upsertMachine, getAlertConfig, closeDb, pruneOldRecords, checkpoint, ensureBuiltinSkills, isDbReady, setSlowQuerySink } from './db/index.js';
 import { BUILTIN_SKILLS } from './default-skills.js';
 import { resolveDockerTransport } from './docker-transport.js';
 import { getRemoteMfu } from './gpu-mfu.js';
@@ -379,6 +381,17 @@ async function initDatabase() {
     console.log('[DB] 数据库初始化完成');
     ensureSettings();
 
+    // 日志持久化的前置条件（P0-2）：log_records.machine_id 是硬外键，
+    // machines 表里必须先有 id='default' 那一行，否则开启 logPersistence 后
+    // 每一条插入都会被外键拒绝（且以前只 warn，UI 完全看不出来）。
+    // 放在这里做一次：失败只 warn，真正的重试交给 persistLogRecord 的退避逻辑。
+    try {
+      await ensureLogPersistenceMachine();
+      console.log(`[DB] 日志持久化主机记录就绪（machines.id=${LOG_PERSIST_MACHINE_ID}）`);
+    } catch (err) {
+      console.warn('[DB] 日志持久化主机记录初始化失败（将在写入时重试）:', errorMessage(err));
+    }
+
     // 内置技能按 id 幂等补齐：新增的内置技能（如「应用部署与发布」）能进到已部署实例，
     // 而不是像以前那样因为「库里已有内置技能」被整体跳过。
     try {
@@ -531,6 +544,17 @@ app.use(express.json({ limit: '10mb' }));
 // 但要在 express.json 之后（这里不改 body，只是习惯上把解析类中间件放前面）。
 app.use(apiMetricsMiddleware);
 
+// ── gzip（P2-2）──────────────────────────────────────────────────────────
+// 之前完全没有压缩：本地首屏 403KB、243 上 1002KB，LCP 4948ms。
+// 337KB 的 index.js 压到约 105KB，是这条链路上性价比最高的一改。
+//
+// 必须排除 SSE：text/event-stream 一旦被 gzip 缓冲，token 就不会逐条吐出来，
+// 助手会从「逐字输出」退化成「等全部生成完再一次性出现」。
+app.use(compression({
+  threshold: 1024, // 小于 1KB 的响应（health 之类）压了反而多耗 CPU
+  filter: shouldCompress,
+}));
+
 // 生产模式：托管前端静态文件
 if (process.env.NODE_ENV === 'production') {
   const clientDist = path.join(__dirname, '..', 'client', 'dist');
@@ -570,20 +594,132 @@ if (process.env.NODE_ENV === 'production') {
   });
 }
 
-// 简易 Rate Limiter（每 IP 每分钟 120 次）
-const rateLimitMap = new Map();
-app.use((req, res, next) => {
-  const ip = (req.ip || req.connection?.remoteAddress || 'unknown').replace('::ffff:', '');
-  // localhost 不限速（回环判定与鉴权旁路、发放令牌共用同一份）
-  if (isLoopbackAddress(ip)) return next();
-  const now = Date.now();
-  const record = rateLimitMap.get(ip) || { count: 0, resetAt: now + 60000 };
-  if (now > record.resetAt) { record.count = 0; record.resetAt = now + 60000; }
-  record.count++;
-  rateLimitMap.set(ip, record);
-  if (record.count > 120) return res.status(429).json({ error: 'Too Many Requests' });
-  next();
-});
+/**
+ * 读一个正整数环境变量，非法/未设置时用默认值。
+ *
+ * 存在的理由：`Number(process.env.X) || 默认值` 会把 `0` 和 `-1` 也当成「没配」，
+ * 而这些阈值一旦变成 0 或负数，限流/读取窗口就会退化成「每次请求都重置」或
+ * 「什么都不读」—— 配置写错时宁可退回安全默认值，也不要静默失效。
+ */
+function envPositiveInt(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+
+/**
+ * 限流（默认每「键」120 次 / 60s，可用 OPENLOG_RATE_LIMIT_MAX / _WINDOW_MS 调整）。
+ *
+ * 为什么键要从「IP」换成「凭据」：
+ *   1. 整套系统的真实调用方都带着 Bearer token（浏览器、监控拨测、脚本），
+ *      同一出口 IP 后面可能坐着整间办公室 —— 按 IP 记账时 120 次/分是**共享**的，
+ *      谁先跑满谁就把别人踢下线（NAT 场景下的经典互相误伤）。
+ *   2. 反过来，单个 token 之前完全不受约束：换个 IP 就能绕过限额。
+ *
+ * 为什么登录端点必须豁免：
+ *   /api/auth/token 是「拿 token 的地方」，它自己吃配额会形成死锁式体验 ——
+ *   用户在登录页刷新几次（每次刷新都会重新取 token）就把配额耗光，
+ *   于是明明什么都没做却再也登不进来。健康检查和静态资源同理：
+ *   它们是无凭据、无状态、成本极低的请求，限流只会伤害可用性探测和首屏加载。
+ *
+ * 为什么 429 要带 Retry-After / X-RateLimit-*：
+ *   没有这些头，客户端只能靠猜（我们自己的前端以前就是这样：直接报错，用户
+ *   除了「过一会儿再试」什么也做不了）。给出剩余秒数后，客户端可以做正确的
+ *   退避，运维看响应头就能判断是打满了还是被限了。
+ */
+const RATE_LIMIT_WINDOW_MS = envPositiveInt(process.env.OPENLOG_RATE_LIMIT_WINDOW_MS, 60_000);
+const RATE_LIMIT_MAX = envPositiveInt(process.env.OPENLOG_RATE_LIMIT_MAX, 120);
+/** 完全不吃配额的前缀（精确匹配或以 `/` 续接） */
+const RATE_LIMIT_EXEMPT_PATHS = ['/api/auth/token', '/api/health'];
+
+/** 取请求来源 IP（去 IPv4-mapped 前缀，保证与回环判定、日志里的写法一致） */
+function requestIp(req) {
+  const raw = req.ip || req.socket?.remoteAddress || req.connection?.remoteAddress || 'unknown';
+  return String(raw).replace('::ffff:', '');
+}
+
+/**
+ * 限流键：有 Bearer token 就按 token 记，没有才退回 IP。
+ *
+ * token 只存 sha256 前 16 位（8 字节）而不是原文：限流桶是长期驻留内存的 Map，
+ * 把凭据明文塞进去等于在堆转储/heapdump 里再抄一份密码；16 位十六进制足够
+ * 区分实际规模下的并发调用方（碰撞概率可忽略），也不需要可逆。
+ */
+export function rateLimitKey(req) {
+  const auth = req.headers?.authorization;
+  if (typeof auth === 'string' && auth.startsWith('Bearer ')) {
+    const token = auth.slice(7).trim();
+    if (token) {
+      return `token:${crypto.createHash('sha256').update(token).digest('hex').slice(0, 16)}`;
+    }
+  }
+  return `ip:${requestIp(req)}`;
+}
+
+/** 该请求是否完全不吃限流配额（登录、健康检查、非 /api 静态资源） */
+export function isRateLimitExempt(req) {
+  const p = req.path || '';
+  // 非 /api 前缀：静态资源与 SPA 页面。它们由 express.static 直接吐文件，
+  // 单次成本远低于一次 JSON 接口，用接口配额去卡它们只会拖慢首屏。
+  if (!isApiPath(p)) return true;
+  return RATE_LIMIT_EXEMPT_PATHS.some((prefix) => p === prefix || p.startsWith(prefix + '/'));
+}
+
+/**
+ * 限流中间件工厂。
+ *
+ * 做成工厂（而不是直接写死 `app.use`）是为了可测：`now` / `buckets` 可注入，
+ * 测试里用假时钟和假 req 就能验证「不同 token 不共享配额」这类语义，
+ * 不必真的起 HTTP 服务器、也不必把回环地址豁免绕过去。
+ *
+ * @returns 中间件，`middleware.buckets` 是它用的桶（供后台清理复用同一个 Map）
+ */
+export function createRateLimiter({
+  max = RATE_LIMIT_MAX,
+  windowMs = RATE_LIMIT_WINDOW_MS,
+  buckets = new Map(),
+  now = () => Date.now(),
+} = {}) {
+  const middleware = (req, res, next) => {
+    if (isRateLimitExempt(req)) return next();
+    const ip = requestIp(req);
+    // localhost 不限速（回环判定与鉴权旁路、发放令牌共用同一份）
+    if (isLoopbackAddress(ip)) return next();
+
+    const key = rateLimitKey(req);
+    const t = now();
+    const record = buckets.get(key);
+    const bucket = (record && t <= record.resetAt)
+      ? record
+      : { count: 0, resetAt: t + windowMs };
+    bucket.count += 1;
+    buckets.set(key, bucket);
+
+    const remaining = Math.max(0, max - bucket.count);
+    // 通过的请求也带剩余额度：客户端能提前退避，而不是等吃到 429 才知道
+    res.setHeader?.('X-RateLimit-Limit', String(max));
+    res.setHeader?.('X-RateLimit-Remaining', String(remaining));
+
+    if (bucket.count > max) {
+      const retryAfter = Math.max(1, Math.ceil((bucket.resetAt - t) / 1000));
+      res.setHeader?.('Retry-After', String(retryAfter));
+      // error 字段保持存在（前端/脚本按它判断失败），文案改中文并带上重试秒数
+      return res.status(429).json({
+        error: `请求过于频繁，请 ${retryAfter} 秒后重试`,
+        retryAfter,
+        limit: max,
+        remaining: 0,
+      });
+    }
+    next();
+  };
+  middleware.buckets = buckets;
+  return middleware;
+}
+
+const rateLimiter = createRateLimiter();
+app.use(rateLimiter);
+// 后台清理（pruneEphemeralMaps）与限流共用同一份桶，避免两处各存一份、各清一套
+const rateLimitMap = rateLimiter.buckets;
 
 // 鉴权中间件（排除公开端点）
 const PUBLIC_PATHS = ['/api/auth/token'];
@@ -619,14 +755,36 @@ const DB_FREE_PATHS = ['/api/auth/token', '/api/db/info', '/api/health'];
  *
  * 注意：它不伪装数据库健康 —— 真实库状态看 `dbReady` 字段与 /api/db/info。
  */
+// ── 版本（P3-2）──────────────────────────────────────────────────────────
+// 发版后最重要的一个问题就是「线上跑的到底是哪一版」。以前只有 /api/health
+// 且不含版本，243 上排查只能靠 `docker inspect` + 记忆。
+// 版本号与 gzip 判定都在 server/runtime-info.js（那边无副作用，可单测）。
+app.get('/api/version', (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json({
+    version: APP_VERSION,
+    commit: APP_COMMIT,
+    node: process.version,
+    startedAt: new Date(Date.now() - Math.round(process.uptime() * 1000)).toISOString(),
+    uptime: Math.round(process.uptime()),
+  });
+});
+
 app.get('/api/health', (req, res) => {
   res.set('Cache-Control', 'no-store');
   res.json({
     ok: true,
+    // 追加字段：老客户端按原字段解析不受影响；新客户端/巡检脚本一眼能看出线上版本
+    version: APP_VERSION,
+    commit: APP_COMMIT,
     uptime: Math.round(process.uptime()),
     dbReady: (() => { try { return isDbReady(); } catch { return false; } })(),
     metricsEnabled: metricsEnabled(),
     timestamp: new Date().toISOString(),
+    // 日志持久化健康（P0-2）：以前 FK 失败只在 console.warn 里，UI 上完全看不到，
+    // /api/logs/history 恒为 0 时没人知道是「没开持久化」还是「写库一直失败」。
+    // 这里不新增顶层字段语义，只追加一个独立对象，老客户端按原字段解析不受影响。
+    logPersistence: (() => { try { return getLogPersistenceHealth(); } catch { return { ok: false, lastError: 'health 读取失败', failedCount: 0 }; } })(),
   });
 });
 
@@ -772,37 +930,194 @@ const watchers = new Map(); // sourceId -> chokidar watcher
 // 文件偏移量记录（每个文件的已读字节位置）
 const fileOffsets = new Map(); // filePath -> lastReadBytes
 
-function readLastLine(filePath, sourceId) {
-  try {
-    const stat = fs.statSync(filePath);
-    const size = stat.size;
-    const lastPos = fileOffsets.get(filePath) ?? 0;
+/**
+ * ─── 增量读取（P0-1）────────────────────────────────────────────────────────
+ *
+ * 旧实现 `readLastLine` 有三个致命问题，实测都是**永久丢日志**：
+ *   1. 一次读出 N 行只 `return` 最后一行 → 同一批里的前 N-1 行连 `saveLog` 都没见到
+ *      （“一次追加 3 行只入库最后一行”“突发 200 行只采 1 行”就是这么来的）；
+ *   2. 读完之后 `fileOffsets.set(filePath, size)` 直接把偏移推到文件末尾 ——
+ *      丢掉的行走完这次事件就再也读不到了，不是延迟，是丢；
+ *   3. `add` 事件只 `fileOffsets.set(filePath, 0)`，一个新建文件里已经写好的
+ *      首段日志要等下一次追加才会被顺带读出来（如果不再追加，首段永远不进库）。
+ *
+ * 新实现的契约：**只消费完整的行**。偏移永远停在最后一个 `\n` 之后，
+ * 文件末尾那半截（写日志的进程正在写）留到下一轮 —— 这样既不会把半行入库，
+ * 也不会让下一轮重复读已消费的部分。
+ */
+const LOG_READ_CHUNK_BYTES = envPositiveInt(process.env.OPENLOG_LOG_READ_CHUNK_BYTES, 4 * 1024 * 1024);
+/** 单次读取最多产出多少行（防止一次 change 事件把几十万行同时塞进内存/DB） */
+const LOG_MAX_LINES_PER_READ = envPositiveInt(process.env.OPENLOG_LOG_READ_MAX_LINES, 5000);
+/**
+ * 首次挂载已有文件时最多回看多少字节 —— 取舍说明：
+ * 挂载一个已经 10GB 的历史日志时，全量读进来会把进程内存打爆（且这些历史
+ * 通常早已被轮转、对当前排障没有价值）。默认只取末尾 2MB。
+ */
+const LOG_INITIAL_TAIL_BYTES = envPositiveInt(process.env.OPENLOG_LOG_INITIAL_TAIL_BYTES, 2 * 1024 * 1024);
+/**
+ * 首次挂载最多入库多少行 —— 字节上限管内存，行上限管 DB/WS：
+ * 2MB 里可能有上百万行短日志（nginx access log），全量入库会让开机瞬间
+ * 写库/推 WS 打满。默认 500 行；剩余部分不会丢，留到下一次 change 事件继续消化。
+ */
+const LOG_INITIAL_MAX_LINES = envPositiveInt(process.env.OPENLOG_LOG_INITIAL_MAX_LINES, 500);
+/** 一次 change 事件里最多连续读几轮（每轮 ≤ LOG_READ_CHUNK_BYTES），防止单次事件无限占用事件循环 */
+const LOG_MAX_DRAIN_ROUNDS = envPositiveInt(process.env.OPENLOG_LOG_MAX_DRAIN_ROUNDS, 8);
 
-    // 文件被轮转（变小了），从头开始读
-    if (size < lastPos) {
-      fileOffsets.set(filePath, 0);
-    }
+/**
+ * 从 `offset` 读到文件末尾（单次预算内），并按行切分。
+ *
+ * @param {string} filePath
+ * @param {number} offset 上次消费到的字节位置
+ * @param {{maxBytes?:number, maxLines?:number, skipFirstPartial?:boolean}} [opts]
+ *   skipFirstPartial —— 从文件中间开始读时（首段回看），丢掉起点所在的半行，
+ *   否则会把一行的后半截当成完整日志入库。
+ * @returns {{lines:string[], nextOffset:number, bytesRead:number, hasMore:boolean,
+ *            rotated:boolean, oversizedLine:boolean}}
+ *   lines —— 完整行（已去 `\r`、已丢空行），**按文件顺序**；
+ *   nextOffset —— 最后一个 `\n` 之后的位置，调用方直接记下即可；
+ *   hasMore —— 本次是否因为预算（字节/行数）截断，后面还有完整行可读。
+ */
+export function readFromOffset(filePath, offset, opts = {}) {
+  const maxBytes = envPositiveInt(opts.maxBytes, LOG_READ_CHUNK_BYTES);
+  const maxLines = envPositiveInt(opts.maxLines, LOG_MAX_LINES_PER_READ);
+  const skipFirstPartial = Boolean(opts.skipFirstPartial);
 
-    if (size === lastPos) return null; // 无新内容
-
-    // 读取新增内容（从上次位置到文件末尾）
-    const fd = fs.openSync(filePath, 'r');
-    const buf = Buffer.alloc(Math.min(size - lastPos, 512 * 1024)); // 最多 512KB
-    fs.readSync(fd, buf, 0, buf.length, lastPos);
-    fs.closeSync(fd);
-    fileOffsets.set(filePath, size);
-
-    const content = buf.toString('utf-8');
-    const lines = content.split('\n').filter(l => l.trim());
-    if (lines.length === 0) return null;
-
-    // 返回最后一行（以及所有新行用于记录）
-    const lastLine = lines[lines.length - 1];
-    return { lastLine, sourceId };
-  } catch (err) {
-    console.error(`[${sourceId}] Read error: ${errorMessage(err)}`);
-    return null;
+  // stat/open 的 ENOENT 故意不吞：文件可能在事件与读取之间被轮转掉，
+  // 由调用方决定怎么记录（这里返回空结果会让“文件被删”和“没有新内容”混为一谈）。
+  const size = fs.statSync(filePath).size;
+  let start = Number.isFinite(offset) && offset > 0 ? Math.floor(offset) : 0;
+  let rotated = false;
+  if (start > size) {
+    // 文件被轮转/截断（size 变小）→ 只能从头读，否则会永久读空
+    start = 0;
+    rotated = true;
   }
+  if (start === size) {
+    return { lines: [], nextOffset: start, bytesRead: 0, hasMore: false, rotated, oversizedLine: false };
+  }
+
+  const wantBytes = Math.min(size - start, maxBytes);
+  const fd = fs.openSync(filePath, 'r');
+  let buf;
+  try {
+    buf = Buffer.allocUnsafe(wantBytes);
+    let got = 0;
+    while (got < wantBytes) {
+      const n = fs.readSync(fd, buf, got, wantBytes - got, start + got);
+      if (n <= 0) break;
+      got += n;
+    }
+    buf = buf.subarray(0, got);
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (buf.length === 0) {
+    return { lines: [], nextOffset: start, bytesRead: 0, hasMore: false, rotated, oversizedLine: false };
+  }
+
+  // 首段回看：起点落在行中间，先跳到第一个换行符之后
+  let base = start; // buf[0] 在文件中的绝对位置
+  if (skipFirstPartial) {
+    const firstNl = buf.indexOf(0x0a);
+    if (firstNl === -1) {
+      // 整段没有换行 → 只是一行的后半截，直接跳过（不产出、不残留）
+      return { lines: [], nextOffset: start + buf.length, bytesRead: buf.length, hasMore: false, rotated, oversizedLine: false };
+    }
+    base = start + firstNl + 1;
+    buf = buf.subarray(firstNl + 1);
+  }
+
+  // 按字节找换行：0x0a 不会出现在 UTF-8 多字节序列内部，字节扫描是安全的，
+  // 而且这样算出来的 nextOffset 一定是字符边界（不会把半个汉字切给下一轮）。
+  const newlines = [];
+  let from = 0;
+  while (newlines.length <= maxLines) {
+    const i = buf.indexOf(0x0a, from);
+    if (i === -1) break;
+    newlines.push(i);
+    from = i + 1;
+  }
+
+  let completeBytes; // 相对 buf 的「已完整结束」字节数
+  let oversizedLine = false;
+  let hasMore = false;
+
+  if (newlines.length === 0) {
+    const atEof = base + buf.length >= size;
+    if (atEof) {
+      // 文件末尾没有换行 → 半行，不消费（偏移停在 base，下一轮连同新写的内容一起读）
+      return { lines: [], nextOffset: base, bytesRead: buf.length, hasMore: false, rotated, oversizedLine: false };
+    }
+    // 预算内一个换行都没有且还没到 EOF：单行就超过 maxBytes 的病态日志。
+    // 不消费的话偏移会永远卡住（后面的日志再也读不到），只能整段当一行吞掉。
+    completeBytes = buf.length;
+    oversizedLine = true;
+    hasMore = base + completeBytes < size;
+  } else if (newlines.length > maxLines) {
+    // 行数超出本次预算：只消费前 maxLines 行，剩下的（含第 maxLines+1 行）留给下一轮
+    completeBytes = newlines[maxLines - 1] + 1;
+    hasMore = true;
+  } else {
+    completeBytes = newlines[newlines.length - 1] + 1;
+    hasMore = base + completeBytes < size;
+  }
+
+  const text = buf.subarray(0, completeBytes).toString('utf8');
+  const lines = text
+    .split('\n')
+    .map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l)) // CRLF 日志：把 \r 去掉，别入库成“看不见的尾巴”
+    .filter((l) => l.trim().length > 0);
+
+  return { lines, nextOffset: base + completeBytes, bytesRead: buf.length, hasMore, rotated, oversizedLine };
+}
+
+/**
+ * 连续读，直到读完或预算用完。返回累计的完整行与新偏移。
+ *
+ * 为什么需要多轮：单轮最多 maxBytes/LOG_MAX_LINES_PER_READ，一次大流量突发
+ * （比如 logrotate 前的批量 flush）很容易超过预算。单轮不追平就会积压，
+ * 而积压的字节在没有新 change 事件时不会再被消费 —— 等同于延迟丢失。
+ */
+export function drainFromOffset(filePath, startOffset, opts = {}) {
+  const maxRounds = envPositiveInt(opts.maxRounds, LOG_MAX_DRAIN_ROUNDS);
+  const lines = [];
+  let offset = Number.isFinite(startOffset) && startOffset > 0 ? Math.floor(startOffset) : 0;
+  let hasMore = false;
+  let rotated = false;
+  let oversizedLine = false;
+
+  for (let round = 0; round < maxRounds; round++) {
+    const r = readFromOffset(filePath, offset, opts);
+    rotated = rotated || r.rotated;
+    oversizedLine = oversizedLine || r.oversizedLine;
+    if (r.lines.length) lines.push(...r.lines);
+    const progressed = r.nextOffset > offset || r.rotated && offset !== 0;
+    offset = r.nextOffset;
+    hasMore = r.hasMore;
+    // 没读到完整行，或已经读完 → 收工（没有 progress 时继续循环只会空转）
+    if (!hasMore || !progressed) break;
+  }
+
+  return { lines, nextOffset: offset, hasMore, rotated, oversizedLine };
+}
+
+/**
+ * 首次挂载（chokidar `add`）时读文件**已有内容**：从末尾回看 LOG_INITIAL_TAIL_BYTES。
+ *
+ * 为什么是回看末尾而不是从 0 开始：从 0 开始读会把历史文件整个灌进来
+ * （见 LOG_INITIAL_TAIL_BYTES 的取舍说明）。为什么起点要跳掉半行：
+ * 任意字节位置几乎必定落在某行中间，不跳就会把半行当完整日志入库。
+ */
+export function readInitialSegment(filePath, opts = {}) {
+  const maxBytes = envPositiveInt(opts.maxBytes, LOG_INITIAL_TAIL_BYTES);
+  const maxLines = envPositiveInt(opts.maxLines, LOG_INITIAL_MAX_LINES);
+  const size = fs.statSync(filePath).size;
+  const start = Math.max(0, size - maxBytes);
+  return readFromOffset(filePath, start, {
+    maxBytes,
+    maxLines,
+    skipFirstPartial: start > 0,
+  });
 }
 
 function startLogWatcher() {
@@ -859,6 +1174,22 @@ function startSourceWatcher(source) {
     }
   }
 
+  /**
+   * 把读到的行统一入内存/入库/推 WS。
+   *
+   * 为什么逐行 saveLog 而不是只留最后一行：日志的「行」才是记录单位，
+   * 一次追加 3 条 ERROR 就是 3 条独立事件，合并成 1 条等于篡改数据（P0-1）。
+   */
+  const ingestLines = (filePath, lines) => {
+    const sourceLabel = `${source.name}/${path.basename(filePath)}`;
+    for (const line of lines) {
+      const logEntry = parseLogLine(line, sourceLabel);
+      logEntry.sourceId = source.id;
+      saveLog(logEntry, source);
+      broadcast({ type: 'log', data: logEntry });
+    }
+  };
+
   try {
     const watcher = chokidar.watch(path.join(logDir, pattern), {
       persistent: true,
@@ -866,18 +1197,52 @@ function startSourceWatcher(source) {
     });
 
     watcher.on('add', (filePath) => {
-      console.log(`[${source.id}] 📄 监听: ${path.basename(filePath)}`);
-      fileOffsets.set(filePath, 0);
+      // 新建/首次发现文件：把**已有内容**读进库，再记偏移。
+      // 旧实现只 `set(filePath, 0)`，首段日志要等下一次追加才可能被带出来；
+      // 文件不再追加就是永久丢失（容器启动日志、一次性脚本日志都是这种）。
+      try {
+        const { lines, nextOffset, oversizedLine } = readInitialSegment(filePath);
+        if (lines.length) {
+          console.log(`[${source.id}] 📄 首段采集: ${path.basename(filePath)}（${lines.length} 行）`);
+          ingestLines(filePath, lines);
+        } else {
+          console.log(`[${source.id}] 📄 监听: ${path.basename(filePath)}`);
+        }
+        // 偏移必须在入库之后落定：中途抛错时宁可让下一轮重读（可能重复几条），
+        // 也不能提前推进偏移把没入库的行彻底跳过。
+        fileOffsets.set(filePath, nextOffset);
+        if (oversizedLine) {
+          console.warn(`[${source.id}] ⚠️ ${path.basename(filePath)} 含超长行（>${LOG_READ_CHUNK_BYTES} 字节），已按截断行入库`);
+        }
+      } catch (err) {
+        // 文件可能在事件与读取之间被删/被轮转；记录后保持 offset 未设置（=0），
+        // 下次 change 事件会从 0 重新对齐。
+        console.error(`[${source.id}] 首段读取失败 ${path.basename(filePath)}: ${errorMessage(err)}`);
+      }
     });
 
     watcher.on('change', (filePath) => {
-      const result = readLastLine(filePath, source.id);
-      if (!result || !result.lastLine) return;
+      try {
+        const startOffset = fileOffsets.get(filePath) ?? 0;
+        const { lines, nextOffset, rotated, oversizedLine } = drainFromOffset(filePath, startOffset);
+        if (rotated) {
+          console.log(`[${source.id}] 🔄 ${path.basename(filePath)} 被轮转/截断，从头重新读取`);
+        }
+        if (oversizedLine) {
+          console.warn(`[${source.id}] ⚠️ ${path.basename(filePath)} 含超长行（>${LOG_READ_CHUNK_BYTES} 字节），已按截断行入库`);
+        }
+        if (lines.length) ingestLines(filePath, lines);
+        // 循环结束后统一更新偏移（而不是每行一次）：读取期间文件还在增长时，
+        // 偏移只认「这一批读到的最后一个完整行之后」，剩下的留给下一个事件。
+        fileOffsets.set(filePath, nextOffset);
+      } catch (err) {
+        console.error(`[${source.id}] Read error: ${errorMessage(err)}`);
+      }
+    });
 
-      const logEntry = parseLogLine(result.lastLine, `${source.name}/${path.basename(filePath)}`);
-      logEntry.sourceId = source.id;
-      saveLog(logEntry, source);
-      broadcast({ type: 'log', data: logEntry });
+    watcher.on('unlink', (filePath) => {
+      // 文件被删/轮转走：清掉偏移，避免同名新文件继承旧偏移而漏读（或误判轮转）
+      fileOffsets.delete(filePath);
     });
 
     watcher.on('error', (err) => {
@@ -958,6 +1323,159 @@ function processQueue(sourceId) {
   });
 }
 
+// ─── 日志持久化（P0-2）────────────────────────────────────────────────────
+//
+// 现象：`logPersistence=true` 时 log_records 一条都进不去，报
+//   SQLite  `FOREIGN KEY constraint failed`
+//   PG      `insert or update on table "log_records" violates foreign key constraint "log_records_machine_id_fkey"`
+// 根因：log_records.machine_id → machines(id) 是硬外键，而代码直接写死
+// `machine_id: 'default'`，machines 表里从来没有 id='default' 这一行。
+// 以前这个错误只 console.warn 一下就没了 —— UI 上什么都看不到，
+// /api/logs/history 永远是 0，运维只会以为「日志没产生」。
+//
+// 修法分三件事：
+//   1. 先 upsert 一条 machines(id='default')，让外键成立（id 与写入的 machine_id 对齐）；
+//   2. 失败**可见**：状态挂到进程内，由 /api/health 的 logPersistence 字段暴露；
+//   3. 失败后退避，别每条日志都去撞一次已经坏掉的 DB。
+const LOG_PERSIST_MACHINE_ID = 'default';
+const LOG_PERSIST_MACHINE_NAME = '本地日志文件';
+/** 失败后的重试间隔：DB 挂了的时候，每条日志都去试一次只会把事件循环和错误日志打爆 */
+const LOG_PERSIST_RETRY_MS = envPositiveInt(process.env.OPENLOG_LOG_PERSIST_RETRY_MS, 30_000);
+
+const logPersistenceState = {
+  ok: true,          // 最近一次持久化是否成功（初始视为健康：还没失败过）
+  failedCount: 0,    // 累计失败次数（不因恢复清零，用于看「坏过多少次」）
+  skippedCount: 0,   // 因为退避窗口而被跳过的条数（这部分是欠账，恢复后不会补写）
+  lastError: null,
+  lastErrorAt: null,
+  lastSuccessAt: null,
+};
+let logPersistenceRetryAt = 0;
+/** 已经 upsert 过的 machine_id 集合（外键只需要成立一次，不必每行日志都写一次） */
+const logMachinesReady = new Set();
+/** machineId -> 正在进行中的 upsert（同 id 并发时共用一次写入，不同 id 互不串台） */
+const logMachineInflight = new Map();
+
+/** 供 /api/health 读取的持久化健康快照（不要直接暴露内部对象，避免被路由改坏） */
+export function getLogPersistenceHealth() {
+  return {
+    ok: logPersistenceState.ok,
+    failedCount: logPersistenceState.failedCount,
+    skippedCount: logPersistenceState.skippedCount,
+    lastError: logPersistenceState.lastError,
+    lastErrorAt: logPersistenceState.lastErrorAt,
+    lastSuccessAt: logPersistenceState.lastSuccessAt,
+    machineReady: logMachinesReady.has(LOG_PERSIST_MACHINE_ID),
+    machines: [...logMachinesReady],
+    retryInMs: Math.max(0, logPersistenceRetryAt - Date.now()),
+  };
+}
+
+/**
+ * 记录一次持久化失败。
+ *
+ * 只在「由好变坏」的那一刻 warn：DB 断开时每条日志都 warn 会把真正的启动
+ * 日志刷没（这正是原来查不出根因的原因之一）。之后的状态变化走 /api/health。
+ */
+export function noteLogPersistenceFailure(err) {
+  const wasOk = logPersistenceState.ok;
+  logPersistenceState.ok = false;
+  logPersistenceState.failedCount += 1;
+  logPersistenceState.lastError = errorMessage(err).slice(0, 300);
+  logPersistenceState.lastErrorAt = new Date().toISOString();
+  logPersistenceRetryAt = Date.now() + LOG_PERSIST_RETRY_MS;
+  // 失败就把「主机记录已就绪」的缓存作废：外键被拒很可能是这一行被删了
+  // （用户在机器列表里删掉 default、或恢复了旧库）。不清缓存的话重试永远
+  // 只会撞外键，永远好不了；清掉后下一次重试会重新 upsert 它。
+  logMachinesReady.clear();
+  if (wasOk) {
+    console.warn(
+      `[DB] 日志持久化失败（${Math.round(LOG_PERSIST_RETRY_MS / 1000)}s 内跳过重试，状态见 /api/health 的 logPersistence）: `
+      + logPersistenceState.lastError,
+    );
+  }
+  return getLogPersistenceHealth();
+}
+
+/**
+ * 确保 machines 表里有 `machineId` 这一行（幂等 upsert），让 log_records 的外键成立。
+ *
+ * 为什么是 upsert 而不是先查后插：并发写日志时多个调用会同时走到这里，
+ * 「查不到 → 插」会撞主键；ON CONFLICT DO UPDATE 把竞态交给数据库解决。
+ * 为什么按 id 分别记账：文件源用的是 source.id（可能是用户自定义的 watchSource
+ * id，比如 'prod-app'），只补 'default' 的话自定义源照样会被外键拒绝。
+ */
+export async function ensureLogPersistenceMachine(machineId = LOG_PERSIST_MACHINE_ID, name = LOG_PERSIST_MACHINE_NAME) {
+  if (logMachinesReady.has(machineId)) return true;
+  if (!isDbReady()) throw new Error('数据库未就绪，无法建立日志持久化主机记录');
+  const inflight = logMachineInflight.get(machineId);
+  if (inflight) return inflight;
+  const p = (async () => {
+    const cfg = ensureSettings();
+    await upsertMachine({
+      id: machineId,
+      type: 'local',
+      name: name || LOG_PERSIST_MACHINE_NAME,
+      host: null,
+      port: null,
+      ssh_user: null,
+      // 记下当前监听的目录，方便在 machines 列表里看出这条「虚拟主机」对应谁
+      log_path: typeof cfg?.logPath === 'string' ? cfg.logPath : null,
+    });
+    logMachinesReady.add(machineId);
+    return true;
+  })().finally(() => { logMachineInflight.delete(machineId); });
+  logMachineInflight.set(machineId, p);
+  return p;
+}
+
+/**
+ * 把一条日志写进 log_records。
+ *
+ * 失败不抛给调用方（saveLog 是采集热路径，抛出去会打断 chokidar 的逐行循环），
+ * 但必须**留痕**：noteLogPersistenceFailure 会更新 /api/health 的 logPersistence。
+ */
+export async function persistLogRecord(log, source = null) {
+  // 退避判断放在最前面：DB 未就绪 / 外键被拒时，每条日志都去试一次只会
+  // 把 failedCount 和事件循环一起打满，而重试成功的概率在窗口内几乎为零。
+  if (!logPersistenceState.ok && Date.now() < logPersistenceRetryAt) {
+    logPersistenceState.skippedCount += 1;
+    return false;
+  }
+  if (!isDbReady()) {
+    // DB 未就绪不算「持久化数据坏了」，但也不能假装写成功：走失败记账 + 退避
+    noteLogPersistenceFailure(new Error('数据库未就绪（dbReady=false）'));
+    return false;
+  }
+  try {
+    // 文件源固定用 'default' 这条「本地日志文件」虚拟主机；其它来源（远程/容器）
+    // 用它们自己的 source.id，并各自补齐 machines 行 —— 否则外键照样会拒。
+    const machineId = source?.id || LOG_PERSIST_MACHINE_ID;
+    await ensureLogPersistenceMachine(machineId, source?.name);
+    await insertLogRecord({
+      id: log.id || uuidv4(),
+      machine_id: machineId,
+      source_type: 'file',
+      source_name: source?.name || log.source || 'unknown',
+      content: log.message || log.raw || '',
+      severity: (log.level || 'info').toLowerCase(),
+      timestamp: log.timestamp ? Math.floor(new Date(log.timestamp).getTime() / 1000) : Math.floor(Date.now() / 1000),
+      parsed: log,
+    });
+    if (!logPersistenceState.ok) {
+      console.log('[DB] 日志持久化已恢复');
+    }
+    logPersistenceState.ok = true;
+    logPersistenceState.lastError = null;
+    logPersistenceState.lastSuccessAt = new Date().toISOString();
+    logPersistenceRetryAt = 0;
+    return true;
+  } catch (err) {
+    noteLogPersistenceFailure(err);
+    return false;
+  }
+}
+
 function saveLog(log, source = null) {
   logs.unshift(log);
 
@@ -971,20 +1489,9 @@ function saveLog(log, source = null) {
   if (settings.logPersistence) {
     const levels = settings.logPersistenceLevels || ['ERROR', 'FATAL', 'WARN'];
     if (levels.includes(log.level)) {
-      try {
-        insertLogRecord({
-          id: log.id || uuidv4(),
-          machine_id: source?.id || 'default',
-          source_type: 'file',
-          source_name: source?.name || log.source || 'unknown',
-          content: log.message || log.raw || '',
-          severity: (log.level || 'info').toLowerCase(),
-          timestamp: log.timestamp ? Math.floor(new Date(log.timestamp).getTime() / 1000) : Math.floor(Date.now() / 1000),
-          parsed: log,
-        })?.catch?.((err) => console.warn('[DB] 日志持久化失败:', errorMessage(err)));
-      } catch (err) {
-        console.warn('[DB] 日志持久化失败:', errorMessage(err));
-      }
+      // 不 await：saveLog 在 chokidar 回调这类同步路径上被逐行调用，
+      // 阻塞会把采集拖成串行。持久化失败由 persistLogRecord 自己记账（见 P0-2）。
+      void persistLogRecord(log, source);
     }
   }
 
@@ -2751,7 +3258,8 @@ app.use((req, res, next) => {
 
 // 以下 Map 的键基数没有上限，不显式清理会随进程运行时间单调增长：
 //   analysisDebounce —— 键是 `${sourceId}:${消息前 120 字}`，日志内容天然不重复
-//   rateLimitMap     —— 原先只有「同一 IP 在窗口过期后再次访问」才重置，换 IP 即残留
+//   rateLimitMap     —— 键是 `token:<sha256 前 16 位>` 或 `ip:<地址>`：token 数量
+//                       本身会随客户端/拨测增长，不清理会单调膨胀（窗口过期的桶才能删）
 //   alertCooldowns   —— 键是 `${sourceId}_${容器名}_${错误签名}`
 // （fileOffsets 在 startLogWatcher 里已有 clear()，watchers/shellSessions 在关闭路径删除，均非泄漏）
 let maintenanceTimer = null;
@@ -2762,8 +3270,8 @@ function pruneEphemeralMaps() {
   for (const [key, ts] of analysisDebounce) {
     if (now - ts > DEBOUNCE_MS) { analysisDebounce.delete(key); removed++; }
   }
-  for (const [ip, record] of rateLimitMap) {
-    if (now > record.resetAt) { rateLimitMap.delete(ip); removed++; }
+  for (const [key, record] of rateLimitMap) {
+    if (now > record.resetAt) { rateLimitMap.delete(key); removed++; }
   }
   // 冷却窗口由用户按分钟配置，这里用 24h 保守兜底
   for (const [key, ts] of alertCooldowns) {

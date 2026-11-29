@@ -72,6 +72,27 @@ for arg in "$@"; do
   esac
 done
 
+# ─── 容器健康检查（P3-7）──────────────────────────────────────────────
+# 243 生产实测：`docker inspect openlog` → Health=none，只有 restart=unless-stopped。
+# 两者的区别：restart 只保证「进程退出后被拉起」，管不了「进程还在、HTTP 已经不响应」
+# 这种半死状态（连接池打满、事件循环卡死、初始化卡在等待锁 —— 都被 restart 当成健康）。
+# 有了 HEALTHCHECK，`docker ps` 会显示 (healthy)/(unhealthy)，监控/运维一眼看得出来。
+#
+# 判据是「HTTP 状态码 < 500」，不是 200：
+#   /api/health 在开启 OPENLOG_TOKEN 鉴权时可能回 401 —— 401 恰恰说明**进程在正常响应**
+#   （鉴权中间件已经跑到了）。健康检查只回答「进程是否响应」，不回答「你有没有令牌」。
+#   把 401 判成不健康会让所有开了鉴权的实例都 unhealthy（然后被自动重启，越修越糟）。
+#   5xx / 连接被拒 / 超时才是不健康。
+CONTAINER_HEALTH_CMD="node -e \"fetch('http://127.0.0.1:'+(process.env.PORT||3011)+'/api/health').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))\""
+# start-period 给 40s：冷启动要建库、连 PG、拉容器列表，30s 容易在慢机器上误判。
+CONTAINER_HEALTH_FLAGS=(
+  --health-cmd "$CONTAINER_HEALTH_CMD"
+  --health-interval=30s
+  --health-timeout=5s
+  --health-retries=3
+  --health-start-period=40s
+)
+
 run() {
   if [ "$DRY_RUN" = "1" ]; then
     # 脱敏后再打印：dry-run 输出会进终端/日志，数据库密码与令牌不能明文出现
@@ -217,6 +238,7 @@ mkdir -p "$DATA_DIR"
 run "docker rm -f '$CONTAINER_NAME' >/dev/null 2>&1 || true"
 run "docker run -d --name '$CONTAINER_NAME' \
   --network '$NETWORK_MODE' --restart unless-stopped \
+  $(printf '%q ' "${CONTAINER_HEALTH_FLAGS[@]}") \
   ${ENV_ARGS[*]} \
   -v '$DATA_DIR:/app/data' \
   -v '$LOGS_VOLUME:/app/logs' \
@@ -335,6 +357,7 @@ if [ "$HEALTHY" = "0" ] && [ -n "$PREV_IMAGE" ]; then
   run "docker rm -f '$CONTAINER_NAME' >/dev/null 2>&1 || true"
   run "docker run -d --name '$CONTAINER_NAME' \
     --network '$NETWORK_MODE' --restart unless-stopped \
+    $(printf '%q ' "${CONTAINER_HEALTH_FLAGS[@]}") \
     ${ENV_ARGS[*]} \
     -v '$DATA_DIR:/app/data' \
     -v '$LOGS_VOLUME:/app/logs' \

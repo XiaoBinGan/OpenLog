@@ -122,22 +122,161 @@ export async function collectSystemStats(opts = {}) {
   };
 }
 
-export default function createMonitorRouter({ monitorHistory, ensureSettings }) {
+/**
+ * /api/monitor/stats 的服务端缓存参数（P2-1）
+ *
+ * 243 的实测：这个端点每次请求都 `await collectSystemStats()` 重新跑一遍
+ * systeminformation 整机扫描（本地 p50 661ms / p95 909ms，100 并发直接 11.9s ≈ 8 rps）。
+ * 而前端是 5–10s 轮询、TSDB 抓取也是秒级，根本不需要每次请求都现扫。
+ *
+ * 所以这里做两件事，**响应体形状一字不改**：
+ *   1. TTL 缓存：3s 内的重复请求直接返回，`X-Cache: hit`；
+ *   2. 单飞（single-flight）：同一 key 的并发请求共享同一个 in-flight Promise，
+ *      100 并发最多只触发 1 次采集（其余全部等同一个 Promise）。
+ *
+ * 失败不按 TTL 缓存：一次抖动若把错误缓存 3s，用户会连续看到好几次「获取监控数据失败」。
+ * 失败只做 500ms 的短退避 —— 足以挡住重试风暴，又不会让用户以为接口挂了。
+ */
+export const STATS_CACHE_TTL_MS = 3000;
+export const STATS_ERROR_BACKOFF_MS = 500;
+/**
+ * 缓存条目上限。正常情况下只有 `'default'` 一个键，但缓存键是按 query 拼的
+ * （以后加了 ?fields= 之类的参数也不用改这里），所以给个硬上限防止
+ * 「随机 query 把 Map 撑大」。超了按最久未使用淘汰。
+ */
+export const STATS_CACHE_MAX_ENTRIES = 32;
+
+/**
+ * 缓存键：区分不同 query 参数（例如 ?fields=… / ?full=1）。
+ * 没有参数时就是 `'default'`。
+ */
+export function statsCacheKey(query) {
+  const q = query && typeof query === 'object' ? query : {};
+  const keys = Object.keys(q).filter(k => q[k] !== undefined).sort();
+  if (keys.length === 0) return 'default';
+  return keys
+    .map(k => `${k}=${Array.isArray(q[k]) ? q[k].join(',') : String(q[k])}`)
+    .join('&');
+}
+
+/**
+ * 造一个「TTL + 单飞 + 失败短退避」的缓存。
+ *
+ * collect / now 可注入：测试里用假采集器数调用次数、用假时钟推进时间，
+ * 不需要真的等 3 秒或扫一遍本机硬件。
+ *
+ * @param {object} [opts]
+ * @param {number} [opts.ttlMs] 成功结果的有效期
+ * @param {number} [opts.errorBackoffMs] 失败结果的退避时间
+ * @param {(ctx: {settings: object}) => Promise<object>} [opts.collect] 采集函数
+ * @param {() => number} [opts.now] 时间源
+ */
+export function createStatsCache({
+  ttlMs = STATS_CACHE_TTL_MS,
+  errorBackoffMs = STATS_ERROR_BACKOFF_MS,
+  collect = collectSystemStats,
+  now = () => Date.now(),
+  maxEntries = STATS_CACHE_MAX_ENTRIES,
+} = {}) {
+  /** @type {Map<string, {at:number, value:object|null, error:Error|null, errorAt:number, inflight:Promise<object>|null}>} */
+  const entries = new Map();
+
+  function entryFor(key) {
+    const existing = entries.get(key);
+    if (existing) {
+      // LRU：命中后移动到末尾，淘汰时从最旧的开始
+      entries.delete(key);
+      entries.set(key, existing);
+      return existing;
+    }
+    if (entries.size >= maxEntries) {
+      const oldestKey = entries.keys().next().value;
+      if (oldestKey !== undefined) entries.delete(oldestKey);
+    }
+    const entry = { at: 0, value: null, error: null, errorAt: 0, inflight: null };
+    entries.set(key, entry);
+    return entry;
+  }
+
+  function start(entry, settings) {
+    const task = (async () => {
+      try {
+        const value = await collect({ settings });
+        entry.value = value;
+        entry.at = now();
+        entry.error = null;
+        entry.errorAt = 0;
+        return value;
+      } catch (err) {
+        // 失败：作废旧值，只记 500ms 退避，绝不按 3s 缓存错误
+        entry.value = null;
+        entry.at = 0;
+        entry.error = err instanceof Error ? err : new Error(String(err));
+        entry.errorAt = now();
+        throw err;
+      } finally {
+        entry.inflight = null;
+      }
+    })();
+    entry.inflight = task;
+    return task;
+  }
+
+  return {
+    /**
+     * @param {string} key
+     * @param {object} settings 仅首次/过期时用于采集（容量告警阈值）
+     * @returns {Promise<{value: object, cache: 'hit'|'miss'}>}
+     */
+    async get(key, settings) {
+      const entry = entryFor(key);
+      const t = now();
+
+      // 1) 命中新鲜缓存
+      if (entry.value && t - entry.at < ttlMs) return { value: entry.value, cache: 'hit' };
+
+      // 2) 上一次刚失败：短退避窗口内直接抛同一个错误，不再打一次采集
+      if (entry.error && t - entry.errorAt < errorBackoffMs) throw entry.error;
+
+      // 3) 已有在途采集：共享它（单飞），不再发起第二次
+      if (entry.inflight) return { value: await entry.inflight, cache: 'hit' };
+
+      // 4) 真正去采集（只有并发里的第一个请求会走到这里）
+      return { value: await start(entry, settings), cache: 'miss' };
+    },
+    clear() { entries.clear(); },
+    size() { return entries.size; },
+    _entries: entries,
+  };
+}
+
+export default function createMonitorRouter({ monitorHistory, ensureSettings, statsCache }) {
   const router = express.Router();
+  // 每个 router 实例一份缓存（生产只挂一次；测试里每次 startApp 都是干净的）
+  const cache = statsCache || createStatsCache();
 
   router.get('/api/monitor/stats', async (req, res) => {
     NO_CACHE_HEADERS(res);
     // 演示模式：不碰 systeminformation / nvidia-smi / 宿主机 SSH，
     // 直接返回常量表里这台「64 核 / 128 GiB / 2 块盘 / 4×RTX 4090」的假机器。
     // 形状与下面 collectSystemStats() 的 return 逐字段一致（fixtures-runtime.js 有对照）。
-    if (isDemoMode()) return res.json(demoJson(demoLocalStats()));
+    if (isDemoMode()) {
+      res.setHeader('X-Cache', 'demo');
+      return res.json(demoJson(demoLocalStats()));
+    }
+    // 缓存键跟着 query 走：无参数 = 'default'
+    const key = statsCacheKey(req.query);
     try {
       const settings = typeof ensureSettings === 'function' ? (ensureSettings() || {}) : {};
-      const stats = await collectSystemStats({ settings });
+      const { value, cache: cacheState } = await cache.get(key, settings);
+      // X-Cache 便于现场验证：hit=没重新采集，miss=这次真的采了
+      res.setHeader('X-Cache', cacheState);
       // processCount / uptime 是给 TSDB 用的附加字段，界面不消费，
       // 但一起返回没有坏处（前端按需取）
-      res.json(stats);
+      res.json(value);
     } catch (err) {
+      // 失败没有可用的缓存值，标 miss 让压测/联调能看出这不是命中
+      res.setHeader('X-Cache', 'miss');
       res.status(500).json({ error: errorMessage(err) });
     }
   });

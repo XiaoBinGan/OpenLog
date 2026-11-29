@@ -36,6 +36,16 @@ services:
       - OPENLOG_DATABASE_URL=postgres://openlog:${POSTGRES_PASSWORD:?必须设置 POSTGRES_PASSWORD}@127.0.0.1:${POSTGRES_PORT:-5432}/openlog
       - OPENLOG_PG_POOL_MAX=${OPENLOG_PG_POOL_MAX:-10}
       - OPENLOG_ENABLE_CONTAINER_EXEC=${OPENLOG_ENABLE_CONTAINER_EXEC:-1}
+    # 与 deploy.sh / install.sh 的 --health-* 保持一致（P3-7）：
+    # 之前只有 restart=unless-stopped，`docker inspect` 里 Health=none —— 进程「活着但不回
+    # HTTP」这种半死状态没人看得见。判据是「状态码 < 500」而不是 200：开了 OPENLOG_TOKEN 时
+    # /api/health 可能回 401，那同样说明进程在正常响应，不该判成 unhealthy。
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:'+(process.env.PORT||3011)+'/api/health').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
     depends_on:
       postgres:
         condition: service_healthy

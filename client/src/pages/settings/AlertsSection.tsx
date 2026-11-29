@@ -150,7 +150,7 @@ function AlertsSection() {
                   {/* 异常关键词 */}
                   <div>
                     <p className="text-xs text-dark-600 mb-1">异常关键词（逗号分隔）</p>
-                    <input
+                    <input aria-label="异常关键词（逗号分隔）"
                       type="text"
                       value={cfg.patterns}
                       onChange={e => updateAlertConfig(machine.id, 'patterns', e.target.value)}
@@ -162,7 +162,7 @@ function AlertsSection() {
                   {/* 严重级别筛选 */}
                   <div>
                     <p className="text-xs text-dark-600 mb-1">严重级别筛选</p>
-                    <select
+                    <select aria-label="严重级别筛选"
                       value={cfg.severity_filter}
                       onChange={e => updateAlertConfig(machine.id, 'severity_filter', e.target.value)}
                       className="w-full px-2.5 py-1.5 bg-dark-800/60 border border-dark-700/50 rounded-lg text-xs text-dark-200 focus:outline-none focus:border-red-500/50 transition-colors"
@@ -179,7 +179,7 @@ function AlertsSection() {
                   {/* 冷却时间 */}
                   <div>
                     <p className="text-xs text-dark-600 mb-1">冷却时间（分钟）</p>
-                    <select
+                    <select aria-label="告警冷却时间（分钟）"
                       value={cfg.cooldown_minutes}
                       onChange={e => updateAlertConfig(machine.id, 'cooldown_minutes', parseInt(e.target.value))}
                       className="w-full px-2.5 py-1.5 bg-dark-800/60 border border-dark-700/50 rounded-lg text-xs text-dark-200 focus:outline-none focus:border-red-500/50 transition-colors"
@@ -195,7 +195,7 @@ function AlertsSection() {
                   {/* Webhook URL */}
                   <div>
                     <p className="text-xs text-dark-600 mb-1">Webhook URL</p>
-                    <input
+                    <input aria-label="Webhook 推送地址"
                       type="text"
                       value={cfg.webhook_url}
                       onChange={e => updateAlertConfig(machine.id, 'webhook_url', e.target.value)}

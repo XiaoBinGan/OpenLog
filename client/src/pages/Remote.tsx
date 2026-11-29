@@ -535,10 +535,23 @@ export default function Remote() {
 
   // 保存服务器
   const saveServer = async () => {
+    // 后端已经把 name/host 设为必填（缺了回 400）。这里先兜一层：
+    // 只填了 IP 是最常见的用法，让它在创建时用 host 当名字，而不是被 400 挡住。
+    const payload: typeof formData = { ...formData };
+    if (!String(payload.name || '').trim()) payload.name = String(payload.host || '').trim();
+    if (!String(payload.host || '').trim()) {
+      alert('主机地址不能为空');
+      return;
+    }
+    const port = Number(payload.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      alert('端口必须是 1–65535 的整数');
+      return;
+    }
     try {
       const url = editingServer ? `/api/remote/servers/${editingServer.id}` : '/api/remote/servers';
       const method = editingServer ? 'PUT' : 'POST';
-      const data = await apiJson<{ success?: boolean; error?: string }>(url, method, formData);
+      const data = await apiJson<{ success?: boolean; error?: string }>(url, method, payload);
       if (data.success) {
         await refreshServers();
         setShowAddModal(false);

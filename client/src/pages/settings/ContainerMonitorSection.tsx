@@ -54,7 +54,7 @@ function ContainerMonitorSection({
             <p className="text-sm text-dark-400">Docker 容器非正常退出时实时推送通知</p>
           </div>
           <label className="relative inline-flex items-center cursor-pointer">
-            <input
+            <input aria-label="容器异常退出通知"
               type="checkbox"
               checked={dockerEventNotify !== false}
               onChange={e => onPatch({ dockerEventNotify: e.target.checked })}
@@ -75,7 +75,7 @@ function ContainerMonitorSection({
             </p>
           </div>
           <label className="relative inline-flex items-center cursor-pointer">
-            <input
+            <input aria-label="容器错误日志实时提醒"
               type="checkbox"
               checked={containerLogWatchEnabled !== false}
               onChange={e => onPatch({ containerLogWatchEnabled: e.target.checked })}
@@ -87,7 +87,7 @@ function ContainerMonitorSection({
         {containerLogWatchEnabled !== false && (
           <div className="flex items-center gap-3">
             <label className="text-sm text-dark-400">检查间隔</label>
-            <select
+            <select aria-label="容器日志检查间隔"
               value={String(containerLogWatchInterval ?? 5000)}
               onChange={e => onPatch({ containerLogWatchInterval: Number(e.target.value) })}
               className="px-3 py-1.5 bg-dark-900 border border-dark-700 rounded-lg text-dark-200 text-sm"
@@ -110,7 +110,7 @@ function ContainerMonitorSection({
             <p className="text-sm text-dark-400">定时扫描所有运行中容器的日志，匹配配置的异常等级</p>
           </div>
           <label className="relative inline-flex items-center cursor-pointer">
-            <input
+            <input aria-label="容器日志定时巡检"
               type="checkbox"
               checked={containerPatrolEnabled || false}
               onChange={e => onPatch({ containerPatrolEnabled: e.target.checked })}
@@ -124,7 +124,7 @@ function ContainerMonitorSection({
           <div className="space-y-3 ml-0">
             <div>
               <label className="block text-sm text-dark-400 mb-1">巡检间隔</label>
-              <select
+              <select aria-label="巡检间隔"
                 value={containerPatrolInterval || '300000'}
                 onChange={e => onPatch({ containerPatrolInterval: e.target.value })}
                 className="w-full px-3 py-2 bg-dark-900 border border-dark-700 rounded-lg text-dark-200 text-sm"
@@ -182,7 +182,7 @@ function ContainerMonitorSection({
         <div className="space-y-3">
           <div>
             <label className="block text-sm text-dark-400 mb-1">退出超过多久算历史容器</label>
-            <select
+            <select aria-label="退出超过多久算历史容器"
               value={String(containerHealthStaleHours ?? 24)}
               onChange={e => onPatch({ containerHealthStaleHours: Number(e.target.value) })}
               className="w-full px-3 py-2 bg-dark-900 border border-dark-700 rounded-lg text-dark-200 text-sm"
@@ -203,7 +203,7 @@ function ContainerMonitorSection({
               </p>
             </div>
             <label className="relative inline-flex items-center cursor-pointer">
-              <input
+              <input aria-label="过滤未采集容器"
                 type="checkbox"
                 checked={containerHealthIgnoreUnobserved !== false}
                 onChange={e => onPatch({ containerHealthIgnoreUnobserved: e.target.checked })}

@@ -1,6 +1,6 @@
 {
   "name": "openlog",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "description": "智能日志分析与监控系统 - AI-Powered Log Analysis & Monitoring",
   "type": "module",
   "scripts": {
@@ -30,6 +30,7 @@
   "dependencies": {
     "better-sqlite3": "^12.9.0",
     "chokidar": "^3.6.0",
+    "compression": "^1.8.2",
     "cors": "^2.8.5",
     "dockerode": "^4.0.12",
     "dotenv": "^16.4.1",

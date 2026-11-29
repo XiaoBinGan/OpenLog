@@ -96,7 +96,7 @@ function WatchSourcesSection({ autoAnalysis, watchSources, onPatch, onDirty }: W
                   <div className={`w-2 h-2 rounded-full flex-shrink-0 ${src.enabled ? 'bg-green-400' : 'bg-dark-600'}`} />
 
                   {/* Service name */}
-                  <input
+                  <input aria-label={`${src.name || '日志服务'} 名称`}
                     type="text"
                     value={src.name}
                     onChange={e => updateSource(idx, { name: e.target.value })}
@@ -125,6 +125,7 @@ function WatchSourcesSection({ autoAnalysis, watchSources, onPatch, onDirty }: W
                   {/* Delete */}
                   {sources.length > 1 && (
                     <button
+                      aria-label={`删除日志服务 ${src.name || idx + 1}`}
                       onClick={() => {
                         const updated = sources.filter((_, i) => i !== idx);
                         onPatch({ watchSources: updated });
@@ -141,7 +142,7 @@ function WatchSourcesSection({ autoAnalysis, watchSources, onPatch, onDirty }: W
                 <div className="grid grid-cols-2 gap-2 px-4 pb-3">
                   <div>
                     <p className="text-xs text-dark-600 mb-1">日志目录</p>
-                    <input
+                    <input aria-label={`${src.name || '日志服务'} 日志目录`}
                       type="text"
                       value={src.path}
                       onChange={e => updateSource(idx, { path: e.target.value })}
@@ -151,7 +152,7 @@ function WatchSourcesSection({ autoAnalysis, watchSources, onPatch, onDirty }: W
                   </div>
                   <div>
                     <p className="text-xs text-dark-600 mb-1">文件模式</p>
-                    <input
+                    <input aria-label={`${src.name || '日志服务'} 文件模式`}
                       type="text"
                       value={src.pattern}
                       onChange={e => updateSource(idx, { pattern: e.target.value })}

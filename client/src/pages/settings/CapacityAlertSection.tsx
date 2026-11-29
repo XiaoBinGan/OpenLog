@@ -48,7 +48,7 @@ function CapacityAlertSection({
             </p>
           </div>
           <label className="relative inline-flex items-center cursor-pointer">
-            <input
+            <input aria-label="内存 / 磁盘超阈值弹窗"
               type="checkbox"
               checked={enabled}
               onChange={e => onPatch({ capacityAlertEnabled: e.target.checked })}
@@ -66,7 +66,7 @@ function CapacityAlertSection({
               <label className="text-sm text-dark-400">内存阈值</label>
               <span className="text-sm font-mono text-amber-400">{mem}%</span>
             </div>
-            <input
+            <input aria-label="内存阈值（百分比）"
               type="range"
               min={50}
               max={99}
@@ -83,7 +83,7 @@ function CapacityAlertSection({
               <label className="text-sm text-dark-400">磁盘阈值</label>
               <span className="text-sm font-mono text-amber-400">{disk}%</span>
             </div>
-            <input
+            <input aria-label="磁盘阈值（百分比）"
               type="range"
               min={50}
               max={99}
@@ -97,7 +97,7 @@ function CapacityAlertSection({
 
           <div>
             <label className="block text-sm text-dark-400 mb-1">关闭后静默时长</label>
-            <select
+            <select aria-label="关闭告警后静默时长"
               value={String(snooze)}
               onChange={e => onPatch({ capacityAlertSnoozeMinutes: Number(e.target.value) })}
               className="w-full px-3 py-2 bg-dark-900 border border-dark-700 rounded-lg text-dark-200 text-sm"

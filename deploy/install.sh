@@ -401,6 +401,24 @@ upgrade_health() {
   return 1
 }
 
+# ─── 容器健康检查（P3-7）──────────────────────────────────────────────
+# 243 生产实测：`docker inspect openlog` → Health=none。restart=unless-stopped 只在
+# 进程退出时生效，对「进程还活着但不回 HTTP」这种半死状态无能为力；HEALTHCHECK 能把
+# 它标成 (unhealthy)，`docker ps` / 监控 / compose 的 depends_on 才看得见。
+#
+# 判据是「状态码 < 500」，不是 200：开了 OPENLOG_TOKEN 时 /api/health 可能回 401，
+# 而 401 说明进程正在正常处理请求（鉴权中间件已经跑到了）。健康检查只判断
+# 「进程是否响应」，不判断「你有没有令牌」；把 401 当不健康会让所有开鉴权的实例被误重启。
+CONTAINER_HEALTH_CMD="node -e \"fetch('http://127.0.0.1:'+(process.env.PORT||3011)+'/api/health').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))\""
+# start-period 40s：冷启动要建库、连 PG、拉容器列表，给足时间避免慢机器误判
+CONTAINER_HEALTH_FLAGS=(
+  --health-cmd "$CONTAINER_HEALTH_CMD"
+  --health-interval=30s
+  --health-timeout=5s
+  --health-retries=3
+  --health-start-period=40s
+)
+
 # 回滚点和启动参数都是全局的：start_container / show_start 在正常路径和回滚路径共用，
 # 保证「回滚」用的就是「升级前那套」网络/端口/卷/环境变量，不会两套命令各写一遍写歪。
 START_ENV_ARGS=()
@@ -458,12 +476,15 @@ build_start_args() {
 }
 
 show_start() {  # $1 = 镜像引用
-  echo "docker run -d --name '$CONTAINER_NAME' --network '$NETWORK_MODE' --restart unless-stopped$START_ENV_SHOWN -v '$DATA_DIR:/app/data' -v '$LOGS_VOLUME:/app/logs' '$1'"
+  # 健康检查参数用 printf %q 转义后再拼：--health-cmd 的值里带引号和括号，
+  # 手写转义很容易在 dry-run 打印出来的命令里变成「复制粘贴跑不通」。
+  echo "docker run -d --name '$CONTAINER_NAME' --network '$NETWORK_MODE' --restart unless-stopped $(printf '%q ' "${CONTAINER_HEALTH_FLAGS[@]}")$START_ENV_SHOWN -v '$DATA_DIR:/app/data' -v '$LOGS_VOLUME:/app/logs' '$1'"
 }
 
 start_container() {  # $1 = 镜像引用；真实执行，失败返回非 0
   docker run -d --name "$CONTAINER_NAME" \
     --network "$NETWORK_MODE" --restart unless-stopped \
+    "${CONTAINER_HEALTH_FLAGS[@]}" \
     "${START_ENV_ARGS[@]}" "${START_VOLS[@]}" "$1" >/dev/null
 }
 

@@ -212,7 +212,10 @@ function LayoutContent() {
           const cName = d.containerName || d.containerId?.slice(0, 12) || '容器';
           const level = (d.level || 'ERROR').toUpperCase();
           const text = String(d.content || d.line || '').replace(/\s+/g, ' ').slice(0, 160);
-          const extra = d.suppressed > 0 ? `（同批还有 ${d.suppressed} 条）` : '';
+          // suppressed 现在同时包含「单轮超过 5 条被截断的部分」和「同模板在抑制窗口内
+          // 被合并的次数」（见 server/container-log-watch.js 的 P2-8 注释），
+          // 所以文案不再说「同批」—— 用户要知道的是「这条错误其实还在反复发生」。
+          const extra = d.suppressed > 0 ? `（同类消息已抑制 ${d.suppressed} 条）` : '';
           const notify = level === 'FATAL' ? toast.error : toast.warning;
           const link = dockerContainerLink(d.sourceId, d.containerId);
           notify(`🐳 ${cName} · ${level}`, {
@@ -291,9 +294,11 @@ function LayoutContent() {
           {/* Navigation */}
           <nav className="flex-1 px-2 py-4 space-y-1">
             {navItems.map((item) => (
+              // 侧边栏折叠时文字节点不渲染，只剩图标 —— 给链接一个稳定的可访问名
               <NavLink
                 key={item.path}
                 to={item.path}
+                aria-label={item.label}
                 className={({ isActive }) =>
                   clsx(
                     'flex items-center px-3 py-2.5 rounded-lg transition-all duration-200',
@@ -312,6 +317,8 @@ function LayoutContent() {
           {/* Toggle Button */}
           <button
             onClick={() => setSidebarOpen(!sidebarOpen)}
+            aria-label={sidebarOpen ? '收起侧边栏' : '展开侧边栏'}
+            aria-expanded={sidebarOpen}
             className="flex items-center justify-center h-12 border-t border-dark-800 text-dark-500 hover:text-dark-300 transition-colors"
           >
             <Menu className="w-5 h-5" />
@@ -342,7 +349,7 @@ function LayoutContent() {
               <Terminal className="w-8 h-8 text-accent-500" />
               <span className="ml-3 font-semibold text-lg">OpenLog</span>
             </div>
-            <button onClick={() => setMobileOpen(false)}>
+            <button aria-label="关闭导航菜单" onClick={() => setMobileOpen(false)}>
               <X className="w-5 h-5 text-dark-400" />
             </button>
           </div>
@@ -387,6 +394,7 @@ function LayoutContent() {
         <header className={clsx("sticky z-30 flex items-center h-14 px-4 bg-dark-950/80 backdrop-blur border-b border-dark-800 md:hidden", demo ? "top-8" : "top-0")}>
           <button 
             onClick={() => setMobileOpen(true)}
+            aria-label="打开导航菜单"
             className="p-2 -ml-2 text-dark-400 hover:text-dark-200"
           >
             <Menu className="w-6 h-6" />

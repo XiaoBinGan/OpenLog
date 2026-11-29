@@ -21,6 +21,135 @@ import {
 import { isDemoMode, DEMO_DISABLED } from '../demo/mode.js';
 import * as demoFixtures from '../demo/fixtures.js';
 
+// ─── 远程服务器入参校验（P2-5）────────────────────────────────────────────
+//
+// 243 的实测：`POST /api/remote/servers` 传 `{}` 会 200 并落盘一条 name 为空、
+// port=22 的记录；`port=65536` 也照样 200。这类记录在列表里显示为空白行，
+// 点连接只会得到 ssh2 的 `Cannot parse privateKey`/认证失败，用户完全看不出是录入问题。
+//
+// 校验放在路由层（而不是 remote.addServer）：addServer 还被 FinalShell 导入复用，
+// 那条路径已经自己兜了默认值，直接改 addServer 会连带影响导入语义。
+//
+// 关于 username：项目里**没有**「空用户名 = 当前用户」的兜底 —— connectServer()/testConnection()
+// 都把 server.username 原样交给 node-ssh（ssh2 必须拿到用户名才能认证），
+// 前端新建弹窗默认就是 'root'，FinalShell 导入缺省也是 'root'。
+// 所以空用户名只会造出一台永远连不上的机器，这里按必填处理。
+
+/** 字段长度上限：只为挡住明显异常的输入，不做业务假设 */
+const NAME_MAX_LEN = 200;
+const HOST_MAX_LEN = 255;
+const USERNAME_MAX_LEN = 64;
+
+/** 端口合法区间（TCP 端口 1–65535；0 与 65536+ 都不是可连接端口） */
+export const SERVER_PORT_MIN = 1;
+export const SERVER_PORT_MAX = 65535;
+
+/**
+ * 响应脱敏：把口令/私钥内容从返回对象里摘掉，只保留「有没有配」。
+ * 历史遗留：POST /api/remote/servers 之前直接把 addServer() 的内存对象回给前端，
+ * 里面带着明文 password（落盘时才加密）。GET /servers 早就不含这些字段，
+ * 这里对齐同一口径，不改变「写成功/失败」的语义。
+ */
+export function maskServerSecrets(server) {
+  if (!server || typeof server !== 'object' || Array.isArray(server)) return server;
+  const { password, privateKey, privateKeyPath, ...rest } = server;
+  return {
+    ...rest,
+    hasPassword: Boolean(password),
+    hasPrivateKey: Boolean(privateKey),
+    hasPrivateKeyPath: Boolean(privateKeyPath),
+  };
+}
+
+/** 任意值 → 去掉首尾空白的字符串（null/undefined → ''） */
+function text(value) {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value).trim();
+  return ''; // 对象/数组不是合法的文本字段
+}
+
+/** 把入参里的 port 规范成整数；无法规范化时返回 null（由调用方报错） */
+function normalizePort(raw) {
+  if (typeof raw === 'number') return Number.isInteger(raw) ? raw : null;
+  if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) return Number(raw.trim());
+  return null;
+}
+
+/**
+ * 校验新建/更新远程服务器的入参。
+ *
+ * @param {unknown} body 请求体
+ * @param {{partial?: boolean}} [opts] partial=true 用于 PUT：只校验**出现了**的字段
+ * @returns {{ok: true, value: object} | {ok: false, error: string, errors: {field: string, error: string, received?: unknown}[]}}
+ */
+export function validateServerPayload(body, { partial = false } = {}) {
+  const src = (body && typeof body === 'object' && !Array.isArray(body)) ? body : {};
+  const errors = [];
+  const value = { ...src };
+  const present = (key) => Object.prototype.hasOwnProperty.call(src, key) && src[key] !== undefined;
+  const fail = (field, error, received) => {
+    errors.push(received === undefined ? { field, error } : { field, error, received });
+  };
+
+  // name：trim 后非空（addServer 会用 host 兜底，但那样列表里就没有可读名字了）
+  if (!partial || present('name')) {
+    const name = text(src.name);
+    if (!name) fail('name', 'name 不能为空', src.name);
+    else if (name.length > NAME_MAX_LEN) fail('name', `name 不能超过 ${NAME_MAX_LEN} 个字符`, name.length);
+    else value.name = name;
+  }
+
+  // host：trim 后非空，且不能含空白（"10.0.0.1 22" 这类粘贴错误要在这里挡住）
+  if (!partial || present('host')) {
+    const host = text(src.host);
+    if (!host) fail('host', 'host 不能为空', src.host);
+    else if (host.length > HOST_MAX_LEN) fail('host', `host 不能超过 ${HOST_MAX_LEN} 个字符`, host.length);
+    else if (/\s/.test(host)) fail('host', 'host 不能包含空白字符', host);
+    else value.host = host;
+  }
+
+  // port：整数 1–65535；新建时缺省 22（与 addServer 的历史默认值一致）
+  if (!partial || present('port')) {
+    if (!present('port') || src.port === '') {
+      value.port = 22;
+    } else {
+      const port = normalizePort(src.port);
+      if (port === null || port < SERVER_PORT_MIN || port > SERVER_PORT_MAX) {
+        fail('port', `port 必须是 ${SERVER_PORT_MIN}-${SERVER_PORT_MAX} 之间的整数`, src.port);
+      } else {
+        value.port = port;
+      }
+    }
+  }
+
+  // username：必填（理由见文件头注释）
+  if (!partial || present('username')) {
+    const username = text(src.username);
+    if (!username) fail('username', 'username 不能为空', src.username);
+    else if (username.length > USERNAME_MAX_LEN) fail('username', `username 不能超过 ${USERNAME_MAX_LEN} 个字符`, username.length);
+    else value.username = username;
+  }
+
+  // 可选字段：只做「是不是文本」的轻校验，值本身（含首尾空白）不动 —— 口令不能 trim。
+  for (const key of ['logPath', 'watchFiles']) {
+    if (!present(key)) continue;
+    const raw = src[key];
+    if (raw === null || typeof raw === 'string' || Array.isArray(raw)) continue;
+    fail(key, `${key} 必须是字符串`, typeof raw);
+  }
+  for (const key of ['password', 'privateKey', 'privateKeyPath']) {
+    if (!present(key)) continue;
+    if (typeof src[key] !== 'string') fail(key, `${key} 必须是字符串`, typeof src[key]);
+  }
+
+  if (errors.length > 0) {
+    // `error` 保持字符串（前端弹窗直接显示 data.error），`errors` 给字段级高亮用
+    return { ok: false, error: errors[0].error, errors };
+  }
+  return { ok: true, value };
+}
+
 export default function createRemoteRouter({ ensureSettings, stripThinking, statsScheduler }) {
   const router = express.Router();
 
@@ -174,9 +303,16 @@ router.get('/api/remote/servers', (req, res) => {
 router.post('/api/remote/servers', async (req, res) => {
   // 演示模式：写操作（落盘 remote-servers.json）一律禁用
   if (isDemoMode()) return res.status(409).json(DEMO_DISABLED);
+  // 入参校验：`{}` / port=65536 / port='abc' 都必须 400 + 字段级原因，不能静默落盘
+  const verdict = validateServerPayload(req.body);
+  if (!verdict.ok) {
+    return res.status(400).json({ error: verdict.error, errors: verdict.errors });
+  }
   try {
-    const server = remote.addServer(req.body);
-    res.json({ success: true, server });
+    const server = remote.addServer(verdict.value);
+    // 响应里不带明文口令：addServer 返回的是内存对象（含 password/privateKey），
+    // 这里按老约定脱敏（历史上有端点直接把明文回给前端）
+    res.json({ success: true, server: maskServerSecrets(server) });
   } catch (err) {
     res.status(400).json({ error: errorMessage(err) });
   }
@@ -185,12 +321,17 @@ router.post('/api/remote/servers', async (req, res) => {
 // Update remote server
 router.put('/api/remote/servers/:id', (req, res) => {
   if (isDemoMode()) return res.status(409).json(DEMO_DISABLED);
+  // PUT 是「部分更新」：只校验发过来的字段，避免只改密码的请求被 name 校验挡住
+  const verdict = validateServerPayload(req.body, { partial: true });
+  if (!verdict.ok) {
+    return res.status(400).json({ error: verdict.error, errors: verdict.errors });
+  }
   try {
-    const server = remote.updateServer(req.params.id, req.body);
+    const server = remote.updateServer(req.params.id, verdict.value);
     if (!server) {
       return res.status(404).json({ error: '服务器不存在' });
     }
-    res.json({ success: true, server });
+    res.json({ success: true, server: maskServerSecrets(server) });
   } catch (err) {
     res.status(400).json({ error: errorMessage(err) });
   }

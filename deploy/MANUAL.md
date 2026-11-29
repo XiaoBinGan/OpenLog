@@ -432,6 +432,8 @@ docker images openlog --format '{{.Tag}} {{.CreatedAt}}' | head -10
 # A) 回到上一个镜像：最快，不改代码
 docker rm -f openlog
 docker run -d --name openlog --network host --restart unless-stopped \
+  --health-cmd "node -e \"fetch('http://127.0.0.1:'+(process.env.PORT||3011)+'/api/health').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))\"" \
+  --health-interval=30s --health-timeout=5s --health-retries=3 --health-start-period=40s \
   -e NODE_ENV=production -e PORT=3001 -e HOST=0.0.0.0 \
   -e OPENLOG_DB_TYPE=postgres \
   -e OPENLOG_DATABASE_URL='postgres://openlog:<密码>@127.0.0.1:5432/openlog' \
@@ -1018,10 +1020,20 @@ scp deploy/deploy.env.example deploy/deploy.sh user@new-host:/tmp/   # 或者 gi
 docker load -i /tmp/openlog-*.tar.gz
 # 按第 3 节起 PG + 准备 deploy.env
 docker run -d --name openlog --network host --restart unless-stopped \
+  --health-cmd "node -e \"fetch('http://127.0.0.1:'+(process.env.PORT||3011)+'/api/health').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))\"" \
+  --health-interval=30s --health-timeout=5s --health-retries=3 --health-start-period=40s \
   -e NODE_ENV=production -e PORT=3001 -e HOST=0.0.0.0 \
   $(grep -v '^#' /tmp/deploy.env | grep -E '^(OPENLOG|APP|DATA|LOGS|NETWORK)' | sed 's/^/-e /' | tr '\n' ' ') \
   -v <DATA_DIR>:/app/data -v openlog-logs:/app/logs openlog:latest
 ```
+
+> **关于 `--health-*`**：`restart=unless-stopped` 只在进程退出时生效，管不了
+> 「进程还活着但不回 HTTP」这种半死状态（连接池打满、事件循环卡死）。带上这组参数后，
+> `docker inspect --format '{{.State.Health.Status}}' openlog` 会给出 `starting/healthy/unhealthy`，
+> `docker ps` 也会显示 `(healthy)`。
+> 判据是「HTTP 状态码 < 500」而不是 200：开了 `OPENLOG_TOKEN` 时 `/api/health` 可能返回 401，
+> 401 说明进程在正常响应（鉴权中间件已经跑到了），同样算健康；5xx / 连接被拒 / 超时才算不健康。
+> `--health-start-period=40s` 是给冷启动（建库、连 PG、拉容器列表）留的余量。
 
 > `deploy/images/*.tar.gz` 已在 `.gitignore` 里，不会污染仓库。
 
@@ -1153,6 +1165,8 @@ cd /workspace/Openlog-new && git reset --hard <commit> && bash deploy/deploy.sh
 # B) 直接跑旧镜像（更快，不改代码）
 docker rm -f openlog
 docker run -d --name openlog --network host --restart unless-stopped \
+  --health-cmd "node -e \"fetch('http://127.0.0.1:'+(process.env.PORT||3011)+'/api/health').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))\"" \
+  --health-interval=30s --health-timeout=5s --health-retries=3 --health-start-period=40s \
   -e NODE_ENV=production -e PORT=3001 -e HOST=0.0.0.0 \
   -e OPENLOG_DB_TYPE=postgres \
   -e OPENLOG_DATABASE_URL='postgres://openlog:<密码>@127.0.0.1:5432/openlog' \

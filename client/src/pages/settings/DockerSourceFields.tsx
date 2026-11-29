@@ -37,7 +37,7 @@ function DockerSourceFields({
         <>
           <div>
             <p className="text-xs text-dark-600 mb-1">SSH 服务器</p>
-            <select
+            <select aria-label="SSH 服务器"
               value={ds.via?.serverId || ''}
               onChange={e => update({ via: { serverId: e.target.value, socketPath: ds.via?.socketPath || '/var/run/docker.sock' } })}
               className="w-full px-2.5 py-1.5 bg-dark-800/60 border border-dark-700/50 rounded-lg text-xs text-dark-200 focus:outline-none focus:border-amber-500/50"
@@ -53,7 +53,7 @@ function DockerSourceFields({
           </div>
           <div>
             <p className="text-xs text-dark-600 mb-1">远端 Docker Socket</p>
-            <input
+            <input aria-label="远端 Docker Socket 路径"
               type="text"
               value={ds.via?.socketPath || '/var/run/docker.sock'}
               onChange={e => update({ via: { serverId: ds.via?.serverId || '', socketPath: e.target.value } })}
@@ -70,7 +70,7 @@ function DockerSourceFields({
             {!ds.socketPath && remoteServers.length > 0 ? (
               <div className="relative">
                 <div className="flex items-center">
-                  <input
+                  <input aria-label="Docker 主机地址"
                     type="text"
                     value={ds.host}
                     onChange={e => update({ host: e.target.value })}
@@ -81,6 +81,8 @@ function DockerSourceFields({
                   />
                   <button
                     type="button"
+                    aria-label={hostDropdownOpen ? '收起远程服务器列表' : '展开远程服务器列表'}
+                    aria-expanded={hostDropdownOpen}
                     onMouseDown={e => { e.preventDefault(); e.stopPropagation(); }}
                     onClick={() => setHostDropdownOpen(!hostDropdownOpen)}
                     className="absolute right-1 top-1/2 -translate-y-1/2 p-1 text-dark-500 hover:text-dark-300 rounded"
@@ -120,7 +122,7 @@ function DockerSourceFields({
                 )}
               </div>
             ) : (
-              <input
+              <input aria-label="Docker 主机地址"
                 type="text"
                 value={ds.host}
                 onChange={e => update({ host: e.target.value })}
@@ -132,7 +134,7 @@ function DockerSourceFields({
           </div>
           <div>
             <p className="text-xs text-dark-600 mb-1">端口</p>
-            <input
+            <input aria-label="Docker 端口"
               type="number"
               value={ds.port}
               onChange={e => update({ port: parseInt(e.target.value) || 2375 })}

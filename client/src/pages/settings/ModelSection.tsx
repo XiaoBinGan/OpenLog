@@ -148,7 +148,7 @@ function ModelSection({
             <div>
               <label className="block text-sm text-dark-400 mb-2">API Key</label>
               <div className="relative">
-                <input
+                <input aria-label="API Key"
                   type={showApiKey ? 'text' : 'password'}
                   value={apiKey}
                   onChange={e => patch({ openaiApiKey: e.target.value })}
@@ -157,6 +157,7 @@ function ModelSection({
                 />
                 <button
                   type="button"
+                  aria-label={showApiKey ? '隐藏 API Key' : '显示 API Key'}
                   onClick={() => setShowApiKey(!showApiKey)}
                   className="absolute right-3 top-1/2 -translate-y-1/2 text-dark-500 hover:text-dark-300"
                 >
@@ -172,7 +173,7 @@ function ModelSection({
           {/* Base URL - always editable */}
           <div>
             <label className="block text-sm text-dark-400 mb-2">API Base URL</label>
-            <input
+            <input aria-label="API Base URL"
               type="text"
               value={baseUrl}
               onChange={e => patch({ openaiBaseUrl: e.target.value })}
@@ -194,7 +195,7 @@ function ModelSection({
             {['ollama', 'vllm', 'sglang', 'lmstudio', 'custom'].includes(provider) ? (
               <div className="space-y-2">
                 <div className="flex gap-2">
-                  <input
+                  <input aria-label="模型名称"
                     type="text"
                     value={model}
                     onChange={e => patch({ model: e.target.value })}
@@ -241,7 +242,7 @@ function ModelSection({
               </div>
             ) : currentProvider.models.length > 0 ? (
               <div className="space-y-2">
-                <select
+                <select aria-label="模型"
                   value={model}
                   onChange={e => patch({ model: e.target.value })}
                   className="w-full px-4 py-2.5 bg-dark-900 border border-dark-800 rounded-lg text-dark-200 focus:outline-none focus:border-accent-500"
@@ -250,7 +251,7 @@ function ModelSection({
                     <option key={m} value={m}>{m}</option>
                   ))}
                 </select>
-                <input
+                <input aria-label="自定义模型名称"
                   type="text"
                   value={customModel}
                   onChange={e => {
@@ -264,7 +265,7 @@ function ModelSection({
                 />
               </div>
             ) : (
-              <input
+              <input aria-label="模型名称"
                 type="text"
                 value={model}
                 onChange={e => patch({ model: e.target.value })}

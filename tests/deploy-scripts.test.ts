@@ -20,7 +20,13 @@ describe('deploy.sh —— 容器/镜像不能混查', () => {
     // 事故：首次部署时镜像已 load、容器还没建，`docker inspect openlog` 命中了
     // openlog:latest 这个镜像，模板 {{.Image}} 报 “map has no entry for key Image”，
     // 在 set -e 下直接打死脚本 —— 表现为「部署失败」但容器根本没起来。
-    const lines = deploy.split('\n').filter(l => l.includes('docker inspect'));
+    // 只看**可执行行**：注释里出现 `docker inspect openlog` 是说明文字
+    //（例如解释 health-cmd 判据时引用了它），不该被当成命令断言。
+    // 这条守卫的目的是「别让容器不存在时误查同名镜像」，误报会逼人删掉有价值的注释。
+    const lines = deploy
+      .split('\n')
+      .filter(l => l.includes('docker inspect'))
+      .filter(l => !l.trim().startsWith('#'));
     expect(lines.length).toBeGreaterThan(0);
     for (const line of lines) {
       expect(line, `未带 --type container: ${line.trim()}`).toContain('--type container');

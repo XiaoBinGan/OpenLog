@@ -100,7 +100,7 @@ function MfuSection({ remoteServers }: MfuSectionProps) {
                 <div className="grid grid-cols-1 md:grid-cols-5 gap-2">
                   <div>
                     <p className="text-xs text-dark-600 mb-1">指标地址（留空=自动发现）</p>
-                    <input
+                    <input aria-label={`${srv.name} 指标地址`}
                       type="text"
                       value={cfg.metricsUrl || ''}
                       onChange={e => updateMfuConfig(srv.id, { metricsUrl: e.target.value })}
@@ -110,7 +110,7 @@ function MfuSection({ remoteServers }: MfuSectionProps) {
                   </div>
                   <div>
                     <p className="text-xs text-dark-600 mb-1">鉴权 Key（留空=自动/不变）</p>
-                    <input
+                    <input aria-label={`${srv.name} 鉴权 Key`}
                       type="password"
                       value={cfg.apiKey || ''}
                       onChange={e => updateMfuConfig(srv.id, { apiKey: e.target.value })}
@@ -121,7 +121,7 @@ function MfuSection({ remoteServers }: MfuSectionProps) {
                   </div>
                   <div>
                     <p className="text-xs text-dark-600 mb-1">激活参数量（B，可选覆盖）</p>
-                    <input
+                    <input aria-label={`${srv.name} 激活参数量（B）`}
                       type="number"
                       min={0}
                       step="0.1"
@@ -135,7 +135,7 @@ function MfuSection({ remoteServers }: MfuSectionProps) {
                     <p className="text-xs text-dark-600 mb-1" title="用于把 MFU 挂到具体显卡：nvidia-smi 进程名匹配（不区分大小写）。例如 python train_server.py → 填 train_server">
                       引擎进程名（可选，正则）
                     </p>
-                    <input
+                    <input aria-label={`${srv.name} 引擎进程名`}
                       type="text"
                       value={cfg.processPattern || ''}
                       onChange={e => updateMfuConfig(srv.id, { processPattern: e.target.value })}
@@ -145,7 +145,7 @@ function MfuSection({ remoteServers }: MfuSectionProps) {
                   </div>
                   <div>
                     <p className="text-xs text-dark-600 mb-1">算力口径</p>
-                    <select
+                    <select aria-label={`${srv.name} 算力口径`}
                       value={cfg.dtype || 'fp16'}
                       onChange={e => updateMfuConfig(srv.id, { dtype: e.target.value })}
                       className="w-full px-2.5 py-1.5 bg-dark-800/60 border border-dark-700/50 rounded-lg text-xs text-dark-200 focus:outline-none focus:border-amber-500/50"
