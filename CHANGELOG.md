@@ -5,7 +5,10 @@
 
 ---
 
-## Unreleased — K8s 写操作 / GPU 使用率 / 调度策略
+## v1.7.0 — 2026-11-29
+
+自 v1.6.0 起 29 个提交。三块：K8s 观测与写操作、AI Infra 的「容量/足迹」判断力与回滚正确性、
+以及 AI Shell 与助手正文的可读性。
 
 只读监控的行为与响应形状一律不变，这一批是**增量**：GPU 使用率的实际值、调度策略与超卖、
 以及默认关闭的写操作。
@@ -49,10 +52,6 @@
 - 要用写操作，除了 `OPENLOG_K8S_WRITE=1` 还需要集群侧权限：`deploy/k8s/rbac.yaml`
   的 operator 变体（scale 子资源 patch、pods delete）。只读 ServiceAccount 继续够用于其它能力。
 - 前端顺序：节点表 → GPU 分配 → GPU 使用率 → 调度策略 → Pod 表 → Warning 事件。
-
----
-
-## 未发布
 
 ### 助手正文统一 MarkdownBody（深色表格排版）
 
@@ -223,6 +222,7 @@ server 38 条、client 280 条全部处理完。清理过程中挖出一个**内
   （依赖整个对象会每次 render 重跑 → 重复请求甚至死循环），逐条加带理由的 disable。
 - **AMD / 昇腾适配器**：只有 fixture 验证，无硬件。
 - **node2**：Ubuntu 18.04 / cgroup v1，k3s 停在 v1.30（skew）。
+
 
 ## v1.6.0 — 2026-11-26
 
