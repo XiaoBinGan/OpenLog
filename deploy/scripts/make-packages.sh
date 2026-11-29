@@ -9,6 +9,7 @@
 #   bash deploy/scripts/make-packages.sh --only arm64     # 只出 arm64
 #   bash deploy/scripts/make-packages.sh --skip-build     # 复用已构建的 openlog:<sha>
 #   bash deploy/scripts/make-packages.sh --dry-run        # 只打印将执行什么
+#   bash deploy/scripts/make-packages.sh --prune          # 构建前自动清构建缓存（Docker 磁盘紧张时用）
 #
 # 每个架构都会做三重校验（镜像元数据 / 容器内 Node / better-sqlite3 ELF e_machine），
 # 任一不过立即中止，绝不产出"标着 arm64 实际是 x86"的包。
@@ -18,6 +19,11 @@
 #   · 否则走 buildx + QEMU 模拟（慢，C++ 原生模块编译可达十几分钟；失败可重试）
 #
 # 依赖：docker（含 buildx）、git、gzip、sha256sum/shasum、tar。
+#
+# 磁盘：Docker Desktop 的虚拟磁盘有独立上限（默认 ~64G），宿主还剩几百 G 时它照样会满。
+#       空间不足时 docker build 会失败在容器内的 `npm install`，报 exit 1 且与真因无关。
+#       所以脚本构建前会检查容器内可用空间（阈值 DOCKER_MIN_FREE_MB，默认 10240），
+#       不足时给中文提示并退出；加 --prune 则先自动清构建缓存。
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -29,6 +35,12 @@ ONLY=""
 SKIP_BUILD=0
 DRY_RUN=0
 NO_TAR=0
+# 构建前自动清理 Docker 构建缓存与悬空镜像（空间不足时才动，不是每次都清）
+PRUNE=0
+# 构建需要的最低可用空间（MiB）。一次原生构建约吃 3–4G；跨架构 QEMU 更高。
+# 低于这个值时，docker build 会失败在容器内的 npm install，报错与真因毫无关系 ——
+# 2026-11-29 连续两次打包失败就是这么耗掉的（真因是 Docker 虚拟磁盘 58.4G 满）。
+DOCKER_MIN_FREE_MB="${DOCKER_MIN_FREE_MB:-10240}"
 
 log()  { printf '\n▶ %s\n' "$*"; }
 ok()   { printf '  ✅ %s\n' "$*"; }
@@ -44,6 +56,7 @@ while [ $# -gt 0 ]; do
     --skip-build) SKIP_BUILD=1; shift ;;
     --dry-run)    DRY_RUN=1; shift ;;
     --no-tar)     NO_TAR=1; shift ;;
+    --prune)      PRUNE=1; shift ;;
     -h|--help)    sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "未知参数: $1（--help 看用法）" ;;
   esac
@@ -58,6 +71,54 @@ command -v docker >/dev/null 2>&1 || die "没有 docker"
 command -v git    >/dev/null 2>&1 || die "没有 git"
 command -v tar    >/dev/null 2>&1 || die "没有 tar"
 sha256_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+
+# ── Docker 虚拟磁盘可用空间（MiB）──────────────────────────────────────────
+# 为什么用容器内 df 而不是宿主 df：Docker Desktop 的磁盘镜像有独立上限
+# （默认 64G），宿主还有几百 G 时它一样会满；宿主的 `df` 完全看不出来。
+# 镜像不存在时返回空串，调用方跳过检查而不是误报「空间充足」。
+docker_free_mb() {
+  docker image inspect alpine:latest >/dev/null 2>&1 || { echo ""; return; }
+  docker run --rm alpine:latest df -k / 2>/dev/null | awk 'NR==2 {print int($4/1024)}'
+}
+
+report_docker_disk() {
+  docker image inspect alpine:latest >/dev/null 2>&1 || return 0
+  printf '  Docker 磁盘：'
+  docker run --rm alpine:latest df -h / 2>/dev/null | awk 'NR==2 {print $3 " 已用 / " $2 "，可用 " $4 "（" $5 "）"}'
+}
+
+# 构建前检查：空间不够时给出「真因 + 三条处理路径」，而不是让 npm install 报 exit 1
+ensure_docker_space() {
+  local free
+  free="$(docker_free_mb)"
+  if [ -z "$free" ]; then
+    warn "读不到 Docker 虚拟磁盘空间（缺 alpine:latest），跳过前置检查"
+    return 0
+  fi
+  if [ "$free" -ge "$DOCKER_MIN_FREE_MB" ]; then
+    ok "Docker 磁盘可用 ${free}MB（阈值 ${DOCKER_MIN_FREE_MB}MB）"
+    return 0
+  fi
+  warn "Docker 磁盘仅剩 ${free}MB（阈值 ${DOCKER_MIN_FREE_MB}MB）"
+  if [ "$PRUNE" = "1" ]; then
+    log "按 --prune 清理构建缓存与悬空镜像"
+    run "docker builder prune -af >/dev/null 2>&1 || true"
+    run "docker image prune -f >/dev/null 2>&1 || true"
+    free="$(docker_free_mb)"
+    ok "清理后可用 ${free}MB"
+  fi
+  if [ -z "$free" ] || [ "$free" -lt "$DOCKER_MIN_FREE_MB" ]; then
+    report_docker_disk || true
+    die "Docker 虚拟磁盘可用空间不足（剩 ${free:-未知}MB，需要约 ${DOCKER_MIN_FREE_MB}MB）。
+  三条处理路径（按顺序试）：
+    1) docker builder prune -af          # 构建缓存通常能腾出几 GB
+    2) docker images 看大小，删掉不用的   # docker rmi <repo:tag>
+    3) Docker Desktop → Settings → Resources → Disk image size 调大（需重启）
+  或者：bash $0 --prune   # 构建前自动清一遍
+  注意：空间不足时 docker build 会失败在容器内的 npm install，
+        报 exit 1 且看不出原因 —— 这就是那道检查存在的理由。"
+  fi
+}
 human()     { du -h "$1" 2>/dev/null | cut -f1 | tr -d ' '; }
 
 HOST_ARCH="$(uname -m)"
@@ -75,6 +136,10 @@ cd "$REPO_DIR"
 SHORT="$(git rev-parse --short=8 "$REF^{commit}" 2>/dev/null)" || die "解析不到 git 引用: $REF"
 COMMIT_FULL="$(git rev-parse "$REF^{commit}")"
 log "出包源：$REF → $SHORT"
+
+# 构建前先确认 Docker 虚拟磁盘还放得下 —— 这道检查晚了会在容器内的 npm install
+# 处报一个与空间毫无关系的 exit 1（真实踩过两次）。
+ensure_docker_space
 
 TARGETS="amd64 arm64"
 [ -n "$ONLY" ] && TARGETS="$ONLY"
@@ -100,7 +165,10 @@ build_and_package() {
   elif [ "$HOST_ARCH" = "$arch" ]; then
     # --provenance=false：关掉 BuildKit 的 attestation manifest，否则 docker save 会报
     # "unable to create manifests file: NotFound: content digest ... not found"
-    run "docker build --provenance=false -t '$tag' ."
+    if ! run "docker build --provenance=false -t '$tag' ."; then
+      report_docker_disk || true
+      die "构建失败。若上面可用空间接近 0，就是 Docker 磁盘满：先 docker builder prune -af 再重试"
+    fi
     ok "原生构建完成"
   else
     warn "跨架构：QEMU 模拟构建（慢，原生模块编译可能 10 分钟以上）"
@@ -116,7 +184,10 @@ build_and_package() {
     fi
     # 用 dockerd 自带的 BuildKit（docker build --platform）：它复用本地镜像库，
     # 比 buildx(docker-container driver) 少一次远端 metadata 解析。
-    run "docker build --platform 'linux/$arch' --provenance=false -t '$tag' ."
+    if ! run "docker build --platform 'linux/$arch' --provenance=false -t '$tag' ."; then
+      report_docker_disk || true
+      die "跨架构构建失败。若可用空间接近 0，先 docker builder prune -af；QEMU 构建更吃空间"
+    fi
     ok "QEMU 构建完成"
   fi
 

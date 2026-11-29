@@ -5,6 +5,24 @@
 
 ---
 
+## 未发布
+
+### 打包脚本：构建前检查 Docker 虚拟磁盘
+
+2026-11-29 连续两次打包失败，报错是 `npm install ... exit code 1/228`，真因却是
+**Docker Desktop 虚拟磁盘 58.4G 写满**（宿主还有 234G，宿主 `df` 完全看不出来）。
+
+`deploy/scripts/make-packages.sh` 现在：
+
+- 构建前用**容器内 `df`** 读可用空间（阈值 `DOCKER_MIN_FREE_MB`，默认 10240）；
+- 不足时给中文提示 + 三条处理路径（`docker builder prune -af` / 删不用的镜像 / 调大 Disk image size），
+  并明说「空间不足时 docker build 会失败在容器内的 npm install，报 exit 1 且与真因无关」；
+- `--prune`：构建前自动清构建缓存与悬空镜像；
+- 构建失败时额外打印磁盘现状，避免再对着 `exit 1` 猜。
+
+4 条不变量断言（`tests/deploy-scripts.test.ts`）钉住：检查必须存在且在构建之前、用容器内 df、
+提示里必须含真因与处理路径、`--prune` 可用。
+
 ## v1.7.7 — 2026-11-29
 
 v1.7.6 UAT 报告（14 条）里的 9 条修复，3 个并行代理按文件所有权切分。剩下 2 条（UAT-05 分析历史落库、UAT-09 时间格式）需要产品决策，未动。

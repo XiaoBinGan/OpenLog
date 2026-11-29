@@ -13,6 +13,40 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8').replace(/\r\n/g, '\n');
 
+describe('make-packages.sh —— 构建前必须检查 Docker 磁盘', () => {
+  const pkg = read('deploy/scripts/make-packages.sh');
+
+  /**
+   * 事故：2026-11-29 连续两次打包失败，报错是 `npm install ... exit code 1/228`，
+   * 真因却是 Docker Desktop 虚拟磁盘 58.4G 写满（宿主还有 200G+，宿主 `df` 看不出来）。
+   * 所以脚本必须在构建前用**容器内 df** 判定空间，并在不足时给出中文处理路径。
+   */
+  it('构建前调用空间检查，且阈值可配', () => {
+    expect(pkg).toContain('ensure_docker_space');
+    expect(pkg).toMatch(/DOCKER_MIN_FREE_MB="\$\{DOCKER_MIN_FREE_MB:-\d+\}"/);
+    // 调用点必须在出包源之后、构建之前
+    const call = pkg.indexOf('ensure_docker_space\n');
+    const build = pkg.indexOf('docker build --provenance=false');
+    expect(call).toBeGreaterThan(0);
+    expect(call).toBeLessThan(build);
+  });
+
+  it('用容器内 df 读空间（宿主 df 看不出 Docker VM 的上限）', () => {
+    expect(pkg).toContain('docker run --rm alpine:latest df -k /');
+  });
+
+  it('空间不足的提示必须写清真因与三条处理路径', () => {
+    expect(pkg).toContain('docker builder prune -af');
+    expect(pkg).toContain('Disk image size');
+    expect(pkg).toContain('npm install');
+  });
+
+  it('--prune 可在构建前自动清理', () => {
+    expect(pkg).toContain('--prune)');
+    expect(pkg).toContain('docker builder prune -af >/dev/null 2>&1 || true');
+  });
+});
+
 describe('deploy.sh —— 容器/镜像不能混查', () => {
   const deploy = read('deploy/deploy.sh');
 
