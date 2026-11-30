@@ -27,7 +27,7 @@
 ### 0.1 本机试跑（最省事，不碰服务器）
 
 ```bash
-git clone https://github.com/XiaoBinGan/OpenLog && cd OpenLog
+git clone https://github.com/openlog-ops/OpenLog && cd OpenLog
 npm install && npm run build && npm start          # 默认 SQLite + 3001 端口
 # 打开 http://127.0.0.1:3001/ ，令牌在 data/.auth_token
 ```

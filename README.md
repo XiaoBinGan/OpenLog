@@ -2,7 +2,7 @@
 
 🤖 AI-powered log analysis & monitoring platform for GPU fleets, Docker hosts and Kubernetes clusters
 
-[![CI](https://github.com/XiaoBinGan/OpenLog/actions/workflows/ci.yml/badge.svg)](https://github.com/XiaoBinGan/OpenLog/actions/workflows/ci.yml)
+[![CI](https://github.com/openlog-ops/OpenLog/actions/workflows/ci.yml/badge.svg)](https://github.com/openlog-ops/OpenLog/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%3E%3D22-brightgreen.svg)](https://nodejs.org/)
 [![Tests](https://img.shields.io/badge/tests-2600%2B%20passed-brightgreen.svg)](#-dev--quality-gates)
@@ -21,7 +21,7 @@ No cloud dependency, no telemetry, no account. One Node process, one port.
 
 > **Offline packages & packaging script:** build both architectures locally on an Apple Silicon Mac with
 > `bash deploy/scripts/make-packages.sh` (amd64 + arm64, each verified); see
-> [deploy/MANUAL.md](deploy/MANUAL.md#一次出双平台包mac-为主). Prebuilt packages: [releases](https://github.com/XiaoBinGan/OpenLog/releases).
+> [deploy/MANUAL.md](deploy/MANUAL.md#一次出双平台包mac-为主). Prebuilt packages: [releases](https://github.com/openlog-ops/OpenLog/releases).
 > The `v1.0.0` tag is the initial open-source snapshot and predates three delivery-chain fixes
 > (`.gitattributes` LF pinning, `install.sh` architecture check, `make-package.sh`). Runtime code is unchanged.
 
@@ -115,7 +115,7 @@ server or cluster involved. The full gallery with per-feature captions lives in
 ### Installation
 
 ```bash
-git clone https://github.com/XiaoBinGan/OpenLog.git
+git clone https://github.com/openlog-ops/OpenLog.git
 cd OpenLog
 npm install
 cd client && npm install && cd ..
@@ -1434,5 +1434,5 @@ Built on the shoulders of [Express](https://expressjs.com/),
 Naming and capability probing are engine-agnostic by design; thanks to the
 [vLLM](https://github.com/vllm-project/vllm), [SGLang](https://github.com/sgl-project/sglang)
 and [Ollama](https://ollama.com/) projects for documenting their OpenAI-compatible surfaces.
-**Website:** https://xiaobingan.github.io/OpenLog/ · **Source:** https://github.com/XiaoBinGan/OpenLog
+**Website:** https://openlog-ops.github.io/OpenLog/ · **Source:** https://github.com/openlog-ops/OpenLog
 

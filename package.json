@@ -56,10 +56,10 @@
   "author": "XiaoBinGan",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/XiaoBinGan/OpenLog.git"
+    "url": "git+https://github.com/openlog-ops/OpenLog.git"
   },
-  "homepage": "https://xiaobingan.github.io/OpenLog/",
+  "homepage": "https://openlog-ops.github.io/OpenLog/",
   "bugs": {
-    "url": "https://github.com/XiaoBinGan/OpenLog/issues"
+    "url": "https://github.com/openlog-ops/OpenLog/issues"
   }
 }
