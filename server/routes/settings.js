@@ -256,7 +256,75 @@ export const SETTINGS_SCHEMA = {
   },
 };
 
-/** 设置键白名单（合并时按它显式赋值）。 */
+/* ══════════════════════════════════════════════════════════════
+ * 一·五、插件 schema 注册（商业版扩展点 2/4）
+ *
+ * 为什么需要：商业版要加设置项（多租户 / 审计保留期 / 值班策略），但不能改这个文件 ——
+ * 一改就要跟开源版的每次 schema 变更做手工 merge，那就退化成 fork 了。
+ *
+ * 三条约束：
+ *   1. **没注册插件时 `getSettingsSchema()` 返回的就是 `SETTINGS_SCHEMA` 本体**
+ *      （引用相等，零拷贝、零开销，行为与改动前逐字节相同）；
+ *   2. 插件键必须以 `enterprise.` 开头 —— 否则超市版可以覆盖 `logPersistenceLevels`
+ *      这类开源键，把校验规则换掉；
+ *   3. 插件声明的 type 必须是已知校验器，否则在**注册期**就报错，而不是等到用户保存时才 500。
+ * ══════════════════════════════════════════════════════════════ */
+
+/** 商业版设置键前缀 */
+export const PLUGIN_SETTINGS_PREFIX = 'enterprise.';
+
+/** 插件注册的 schema 条目（key → rule） */
+const pluginSchemaEntries = new Map();
+/** 合并后的视图：未注册任何插件时 === SETTINGS_SCHEMA（同一个引用） */
+let mergedSchema = SETTINGS_SCHEMA;
+let mergedKeys = null;
+
+/**
+ * 注册商业版设置项。
+ * @param {Record<string, object>} entries 形如 `{ 'enterprise.auditRetentionDays': { type: 'number', ... } }`
+ */
+export function registerSettingsSchema(entries) {
+  if (!entries || typeof entries !== 'object') return;
+  const staged = [];
+  for (const [key, rule] of Object.entries(entries)) {
+    if (!key.startsWith(PLUGIN_SETTINGS_PREFIX)) {
+      throw new Error(
+        `插件设置键必须以 ${PLUGIN_SETTINGS_PREFIX} 开头（收到 ${key}）—— 不允许覆盖开源版已有设置项`,
+      );
+    }
+    if (!rule || typeof rule !== 'object') continue;
+    if (!VALIDATORS[rule.type]) {
+      throw new Error(`插件设置键 ${key} 声明了未知类型 ${rule.type}（已知：${Object.keys(VALIDATORS).join(' / ')}）`);
+    }
+    if (SETTINGS_SCHEMA[key]) {
+      throw new Error(`插件设置键 ${key} 与开源版设置键重名`);
+    }
+    staged.push([key, rule]);
+  }
+  if (staged.length === 0) return;
+  for (const [key, rule] of staged) pluginSchemaEntries.set(key, rule);
+  mergedSchema = { ...SETTINGS_SCHEMA, ...Object.fromEntries(pluginSchemaEntries) };
+  mergedKeys = Object.keys(mergedSchema);
+}
+
+/** 当前生效的 schema（含插件）。无插件时返回 SETTINGS_SCHEMA 本体。 */
+export function getSettingsSchema() {
+  return mergedSchema;
+}
+
+/** 当前生效的键白名单（含插件）。无插件时返回同一个冻结数组。 */
+export function getSettingsKeys() {
+  return mergedKeys || SETTINGS_KEYS;
+}
+
+/** 测试用：清空插件注册 */
+export function __resetPluginSettingsSchemaForTests() {
+  pluginSchemaEntries.clear();
+  mergedSchema = SETTINGS_SCHEMA;
+  mergedKeys = null;
+}
+
+/** 设置键白名单（合并时按它显式赋值）。**只含开源版基础键** —— 插件键走 getSettingsKeys()。 */
 export const SETTINGS_KEYS = Object.freeze(Object.keys(SETTINGS_SCHEMA));
 
 /* ══════════════════════════════════════════════════════════════
@@ -605,8 +673,10 @@ export function validateSettingsPatch(body) {
   const ignored = [];
   const details = [];
 
+  // 用合并后的视图：没注册插件时它就是 SETTINGS_SCHEMA 本体
+  const schema = getSettingsSchema();
   for (const key of Object.keys(body)) {
-    const rule = SETTINGS_SCHEMA[key];
+    const rule = schema[key];
     if (!rule) {
       details.push({
         key,
