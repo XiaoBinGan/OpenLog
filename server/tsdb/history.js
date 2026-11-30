@@ -63,8 +63,16 @@ export function samplesToHistory(seriesList, opts = {}) {
 
   for (const series of Array.isArray(seriesList) ? seriesList : []) {
     if (!series || typeof series.name !== 'string') continue;
+    // ⚠️ 字段名以 **store.queryRange 的真实输出**为准：它给的是 `{ ts, value }`
+    // （见 server/tsdb/store.js 的 bucket.points.push({ ts, value })）。
+    // 之前这里写死 `{ t, v }`，于是每个点都被判成非法值过滤掉，`?range=` 永远静默
+    // 回退内存数组 —— 部署到真机才发现。两种名字都接受，是为了让上游改字段时不至于
+    // 又静默空转。
     const points = (Array.isArray(series.points) ? series.points : [])
-      .map((p) => ({ t: Number(p?.t), v: Number(p?.v) }))
+      .map((p) => ({
+        t: Number(p?.t ?? p?.ts),
+        v: Number(p?.v ?? p?.value),
+      }))
       .filter((p) => Number.isFinite(p.t) && Number.isFinite(p.v))
       .sort((a, b) => a.t - b.t);
 

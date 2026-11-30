@@ -107,6 +107,31 @@ describe('network 是 counter，要差分（v1.7.9 修正）', () => {
   });
 });
 
+
+describe('字段名必须跟 store.queryRange 的真实输出一致', () => {
+  it('接受 { ts, value }（store 的实际输出）', () => {
+    const out = samplesToHistory([
+      { name: HISTORY_METRICS.cpu, labels: {}, points: [{ ts: T0, value: 10 }, { ts: T0 + 30_000, value: 20 }] },
+    ]);
+    expect(out).toHaveLength(2);
+    expect(out[0].cpu).toBe(20);
+    expect(out[1].cpu).toBe(10);
+  });
+
+  it('也接受 { t, v }（测试与上游简写）', () => {
+    const out = samplesToHistory([series(HISTORY_METRICS.cpu, [pt(0, 7)])]);
+    expect(out[0].cpu).toBe(7);
+  });
+
+  it('counter 同样吃两种字段名', () => {
+    const out = samplesToHistory([
+      { name: COUNTER_METRICS.networkRx, labels: {}, points: [{ ts: T0, value: 0 }, { ts: T0 + 1000, value: 1000 }] },
+    ]);
+    // 1000 bytes / 1000ms = 1000 bytes/s
+    expect(out[0].network).toBeCloseTo(1000, 3);
+  });
+});
+
 describe('parseRange', () => {
   it('支持 s/m/h/d', () => {
     expect(parseRange('30s')).toBe(30_000);
