@@ -181,8 +181,8 @@ describe('detectAccelerator —— 真有 / 没有 / 混合', () => {
     expect(detectAccelerator(normalizedNode('n3', { 'huawei.com/Ascend310P': '1' }))).toBe('ascend');
   });
 
-  it('未知厂商：任意 *.com/gpu → generic', () => {
-    expect(detectAccelerator(normalizedNode('n4', { 'example.com/gpu': '4' }))).toBe('generic');
+  it('白名单内的厂商（沐曦）→ generic 兜底', () => {
+    expect(detectAccelerator(normalizedNode('n4', { 'metax-tech.com/gpu': '4' }))).toBe('generic');
   });
 
   it('混合节点按 nvidia → amd → ascend → generic 取第一个（顺序确定，不看键顺序）', () => {
@@ -197,7 +197,7 @@ describe('detectAccelerator —— 真有 / 没有 / 混合', () => {
     }))).toBe('amd');
 
     expect(detectAccelerator(normalizedNode('mix', {
-      'example.com/gpu': '1',
+      'metax-tech.com/gpu': '1',
       'huawei.com/Ascend910': '1',
     }))).toBe('ascend');
   });
@@ -680,10 +680,10 @@ describe('generic —— 兜底：只数整卡，不猜任何东西', () => {
   });
 
   it('detectFromNode：任意 *.com/gpu 或 gpu.present 标签', () => {
-    expect(generic.detectFromNode(normalizedNode('n', { 'example.com/gpu': '4' }))).toBe(true);
+    expect(generic.detectFromNode(normalizedNode('n', { 'metax-tech.com/gpu': '4' }))).toBe(true);
     expect(generic.detectFromNode(normalizedNode('n', { 'nvidia.com/gpu': '1' }))).toBe(true);
     expect(generic.detectFromNode({
-      metadata: { labels: { 'example.com/gpu.present': 'true' } },
+      metadata: { labels: { 'metax-tech.com/gpu.present': 'true' } },
       status: { allocatable: {} },
     })).toBe(true);
     expect(generic.detectFromNode(normalizedNode('n', { cpu: '8' }))).toBe(false);
@@ -691,10 +691,10 @@ describe('generic —— 兜底：只数整卡，不猜任何东西', () => {
   });
 
   it('readCapacity：只数张数，显存未知、算力按整卡 100 点', () => {
-    const capacity = generic.readCapacity(normalizedNode('n', { 'example.com/gpu': '2' }));
-    expect(capacity.resourceKey).toBe('example.com/gpu');
+    const capacity = generic.readCapacity(normalizedNode('n', { 'metax-tech.com/gpu': '2' }));
+    expect(capacity.resourceKey).toBe('metax-tech.com/gpu');
     expect(capacity.devices).toHaveLength(2);
-    expect(capacity.devices[0]).toMatchObject({ id: 'example.com/gpu#0', memMiB: 0, cores: 100 });
+    expect(capacity.devices[0]).toMatchObject({ id: 'metax-tech.com/gpu#0', memMiB: 0, cores: 100 });
     expect(capacity.totalCores).toBe(200);
     expect(capacity.totalMemMiB).toBe(0);
     expect(capacity.canShare).toBe(false);
@@ -702,17 +702,17 @@ describe('generic —— 兜底：只数整卡，不猜任何东西', () => {
 
   it('readAllocation：只认整卡占用', () => {
     const allocation = generic.readAllocation({
-      spec: { nodeName: 'node9', containers: [{ name: 'a', resources: { limits: { 'example.com/gpu': '1' } } }] },
+      spec: { nodeName: 'node9', containers: [{ name: 'a', resources: { limits: { 'metax-tech.com/gpu': '1' } } }] },
     });
     expect(allocation.devices).toHaveLength(1);
-    expect(allocation.devices[0].id).toBe('example.com/gpu#alloc-0');
+    expect(allocation.devices[0].id).toBe('metax-tech.com/gpu#alloc-0');
     expect(allocation.nodeName).toBe('node9');
     expect(generic.readAllocation(null).source).toBe('none');
   });
 
   it('renderResources：必须显式给 resourceKey（否则 Pod 会不带 GPU 请求跑起来）', () => {
-    expect(generic.renderResources({ accelerators: 2, resourceKey: 'example.com/gpu' }))
-      .toEqual({ 'example.com/gpu': '2' });
+    expect(generic.renderResources({ accelerators: 2, resourceKey: 'metax-tech.com/gpu' }))
+      .toEqual({ 'metax-tech.com/gpu': '2' });
     expect(() => generic.renderResources({ accelerators: 2 })).toThrow(/resourceKey/);
   });
 
@@ -790,8 +790,8 @@ describe('renderAcceleratorResources —— 上层唯一入口', () => {
   });
 
   it('未知厂商：带 resourceKey 能渲染，不带则抛错', () => {
-    expect(renderAcceleratorResources({ vendor: 'xxx', accelerators: 1, resourceKey: 'example.com/gpu' }))
-      .toEqual({ 'example.com/gpu': '1' });
+    expect(renderAcceleratorResources({ vendor: 'xxx', accelerators: 1, resourceKey: 'metax-tech.com/gpu' }))
+      .toEqual({ 'metax-tech.com/gpu': '1' });
     expect(() => renderAcceleratorResources({ vendor: 'xxx', accelerators: 1 })).toThrow(/resourceKey/);
   });
 
@@ -834,9 +834,9 @@ describe('共享工具（generic.js）—— 数字口径与形状兜底', () =>
   it('nodeResourceKeys：capacity ∪ allocatable 去重，顺序稳定', () => {
     const keys = nodeResourceKeys({
       capacity: { cpu: '8', 'amd.com/gpu': '1' },
-      allocatable: { 'amd.com/gpu': '1', 'example.com/gpu': '2' },
+      allocatable: { 'amd.com/gpu': '1', 'metax-tech.com/gpu': '2' },
     });
-    expect(keys).toEqual(['cpu', 'amd.com/gpu', 'example.com/gpu']);
+    expect(keys).toEqual(['cpu', 'amd.com/gpu', 'metax-tech.com/gpu']);
     expect(nodeResourceKeys(null)).toEqual([]);
   });
 
@@ -919,8 +919,8 @@ describe('跨厂商不变量 —— A4 要能用一个公式算容量', () => {
       rawPod({ limits: { 'huawei.com/Ascend910': '1' } }),
     ],
     generic: [
-      normalizedNode('gen', { 'example.com/gpu': '2' }),
-      rawPod({ limits: { 'example.com/gpu': '1' } }),
+      normalizedNode('gen', { 'metax-tech.com/gpu': '2' }),
+      rawPod({ limits: { 'metax-tech.com/gpu': '1' } }),
     ],
   };
 

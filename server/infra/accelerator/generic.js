@@ -393,23 +393,94 @@ export function coerceCount(raw, label) {
 // ─── 兜底适配器 ────────────────────────────────────────────────────────────
 
 /** 任意设备插件的整卡资源键：`<domain>.com/gpu`（nvidia.com/gpu、amd.com/gpu…）。 */
-const GPU_KEY_RE = /^[a-z0-9][a-z0-9.-]*\.com\/gpu$/i;
+/**
+ * 内置的加速卡资源键（k8s 扩展资源名）。
+ *
+ * 为什么是白名单而不是 `*.com/gpu` 正则：国产卡的资源名大多**不叫 gpu** ——
+ * 摩尔线程是 `mthreads.com/vgpu`、寒武纪 `cambricon.com/mlu`、海光 `hygon.com/dcu`、
+ * 燧原 `enflame.com/gcu`、昆仑芯 `baidu.com/xpu`。用正则只认 `.com/gpu` 会把这些卡
+ * **完全漏掉**（不是「读不到显存」，是「发现不了这张卡」），用户只会以为不支持。
+ *
+ * 对比大小写不敏感（`huawei.com/Ascend910` 官方就带大写）。
+ */
+export const BUILTIN_RESOURCE_KEYS = Object.freeze([
+  // ── 国际 ──
+  'nvidia.com/gpu',
+  'amd.com/gpu',
+  // ── 国产（昇腾另有专门适配器；这里保留是为了混合节点上 generic 也能兜底识别）──
+  'huawei.com/Ascend910',
+  'huawei.com/Ascend910B',
+  'huawei.com/Ascend310',
+  'metax-tech.com/gpu',       // 沐曦
+  'iluvatar.com/gpu',         // 天数智芯
+  'mthreads.com/vgpu',        // 摩尔线程（HAMi 用 vgpu 这个键）
+  'mthreads.com/gpu',
+  'cambricon.com/mlu',        // 寒武纪
+  'cambricon.com/vmlu',
+  'hygon.com/dcu',            // 海光
+  'enflame.com/gcu',          // 燧原
+  'baidu.com/xpu',            // 昆仑芯
+  'kunlunxin.com/xpu',
+  'birentech.com/gpu',        // 壁仞
+  'graphcore.ai/ipu',
+]);
 
-/** 设备插件爱用的节点标签：`<domain>.com/gpu.present: "true"`。 */
-const GPU_LABEL_RE = /\.com\/gpu\.present$/i;
+/** 运行时追加的资源键（来自设置项 `acceleratorExtraResourceKeys`，用于未列出的新卡）。 */
+const extraResourceKeys = new Set();
 
-/** 在节点上找第一个「数量 > 0」的 `*.com/gpu` 资源键。 */
+/** 加速卡关键字：用于资源名与 `.present` 标签的粗筛。 */
+const ACCEL_WORD_RE = /(gpu|vgpu|mlu|dcu|gcu|xpu|ipu|npu)/i;
+
+/**
+ * 注册额外资源键（覆盖式，不是追加式 —— 重复调用要幂等）。
+ * @param {unknown} keys 字符串数组；非法项忽略
+ */
+export function setExtraResourceKeys(keys) {
+  extraResourceKeys.clear();
+  for (const raw of Array.isArray(keys) ? keys : []) {
+    const norm = asText(raw).trim();
+    if (norm !== '') extraResourceKeys.add(norm.toLowerCase());
+  }
+}
+
+/** 测试用：清空运行时追加的键。 */
+export function resetExtraResourceKeys() {
+  extraResourceKeys.clear();
+}
+
+/**
+ * 这个资源键是不是加速卡。
+ * 先查运行时追加（用户配置优先），再查内置白名单。
+ * @param {unknown} key
+ * @returns {boolean}
+ */
+export function isAcceleratorResourceKey(key) {
+  const norm = asText(key).trim().toLowerCase();
+  if (norm === '') return false;
+  if (extraResourceKeys.has(norm)) return true;
+  return BUILTIN_RESOURCE_KEYS.some((k) => k.toLowerCase() === norm);
+}
+
+/** 在节点上找第一个「数量 > 0」的加速卡资源键。 */
 function findGpuKey(node) {
   for (const key of nodeResourceKeys(node)) {
-    if (GPU_KEY_RE.test(key) && nodeResource(node, key).value > 0) return key;
+    if (isAcceleratorResourceKey(key) && nodeResource(node, key).value > 0) return key;
   }
   return null;
 }
 
-/** 节点是否有 `*.com/gpu.present=true` 这种「装了 GPU」的标签。 */
+/**
+ * 节点是否有「装了加速卡」的标签。
+ *
+ * 各家设备插件的标签名很杂（`nvidia.com/gpu.present`、`metax-tech.com/gpu.present`、
+ * `cambricon.com/mlu.present`…），所以不枚举全名，只要求：
+ * 以 `.present` 结尾 + 名字含加速卡关键字 + 值为 `"true"`。
+ * 这个筛选足够严（普通业务标签不会叫 `*.present=true`），又能覆盖未知厂商。
+ */
 function hasGpuLabel(node) {
   const labels = nodeLabels(node);
-  return Object.keys(labels).some((key) => GPU_LABEL_RE.test(key)
+  return Object.keys(labels).some((key) => /\.present$/i.test(key)
+    && ACCEL_WORD_RE.test(key)
     && asText(labels[key]).trim().toLowerCase() === 'true');
 }
 
@@ -465,7 +536,7 @@ export function readCapacity(node) {
 export function readAllocation(pod) {
   const nodeNameOfPod = podNodeName(pod);
   const declared = podResources(pod);
-  const key = Object.keys(declared).find((name) => GPU_KEY_RE.test(name) && declared[name] > 0);
+  const key = Object.keys(declared).find((name) => isAcceleratorResourceKey(name) && declared[name] > 0);
   if (key === undefined) return emptyAllocation(nodeNameOfPod);
 
   const count = readCount(declared[key]);
@@ -510,7 +581,47 @@ export function renderResources({ accelerators, memoryMiB, coresPercent, resourc
 }
 
 /**
- * 探测命令：未知厂商没有通用工具，返回空串（调用方据此跳过实测采集）。
+ * 资源键 → 该厂商的显存/利用率查询命令。
+ *
+ * 每家工具不同：NVIDIA `nvidia-smi`、AMD `rocm-smi`、昇腾 `npu-smi`、
+ * 沐曦 `mx-smi`、天数 `ixsmi`、摩尔线程 `mthreads-gmi`、寒武纪 `cnmon`、
+ * 海光 `hy-smi`、燧原 `brsmi`、昆仑芯 `xpu-smi`。
+ * 没列出的（用户自定义资源键）返回空串 —— 调用方据此跳过实测采集，
+ * 而不是猜一个命令然后报「命令不存在」。
+ */
+const PROBE_BY_RESOURCE = Object.freeze({
+  'nvidia.com/gpu': 'nvidia-smi',
+  'amd.com/gpu': 'rocm-smi',
+  'huawei.com/ascend910': 'npu-smi',
+  'huawei.com/ascend910b': 'npu-smi',
+  'huawei.com/ascend310': 'npu-smi',
+  'metax-tech.com/gpu': 'mx-smi',
+  'iluvatar.com/gpu': 'ixsmi',
+  'mthreads.com/vgpu': 'mthreads-gmi',
+  'mthreads.com/gpu': 'mthreads-gmi',
+  'cambricon.com/mlu': 'cnmon',
+  'cambricon.com/vmlu': 'cnmon',
+  'hygon.com/dcu': 'hy-smi',
+  'enflame.com/gcu': 'brsmi',
+  'baidu.com/xpu': 'xpu-smi',
+  'kunlunxin.com/xpu': 'xpu-smi',
+  'birentech.com/gpu': 'brsmi',
+});
+
+/**
+ * 按资源键取探测命令；不认识返回空串。
+ * @param {unknown} resourceKey
+ * @returns {string}
+ */
+export function probeCommandFor(resourceKey) {
+  const norm = asText(resourceKey).trim().toLowerCase();
+  if (norm === '') return '';
+  if (extraResourceKeys.has(norm)) return '';   // 自定义键：没有通用命令，不猜
+  return PROBE_BY_RESOURCE[norm] || '';
+}
+
+/**
+ * 探测命令（无参兼容形式）：generic 不认识具体资源键时返回空串。
  * @returns {string}
  */
 export function probeCommand() {
@@ -536,6 +647,7 @@ const adapter = Object.freeze({
   readAllocation,
   renderResources,
   probeCommand,
+  probeCommandFor,
   peakFlops,
 });
 
