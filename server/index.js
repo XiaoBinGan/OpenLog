@@ -38,6 +38,8 @@ import {
   withDeviceCapacityThresholds,
 } from './capacity-alerts.js';
 import { createTsdbSubsystem } from './tsdb/index.js';
+import { systemStatsToSamples } from './tsdb/self-metrics.js';
+import { samplesToHistory } from './tsdb/history.js';
 import { createPrometheusRouter } from './routes/prometheus.js';
 import { validateQueryArgs as validateMetricQuery, summarizeQueryResult } from './tsdb/ai-tools.js';
 import { createEvaluator as createTsdbEvaluator } from './tsdb/promql-engine.js';
@@ -1871,7 +1873,22 @@ function startMonitor() {
       if (monitorHistory.length > 1000) {
         monitorHistory.pop();
       }
-      
+
+      // 趋势落库（#7）：内存数组只有 1000 点（≈8.3 小时）且重启即失，
+      // 这里同时写一份到 TSDB，让「上周五那次抖动」还能查回来。
+      // 不 await：写库失败不能拖慢采集节奏（每 30s 一次），也不该冒泡到外层的 catch。
+      void (async () => {
+        try {
+          await tsdb.store.writeSamples(systemStatsToSamples(stats));
+        } catch (err) {
+          // 只在第一次失败时提示，避免 TSDB 长期不可用时刷屏
+          if (!startMonitor.__tsdbWarned) {
+            startMonitor.__tsdbWarned = true;
+            console.warn(`[Monitor] 趋势落库失败（不影响内存曲线）：${errorMessage(err)}`);
+          }
+        }
+      })();
+
       broadcast({ type: 'monitor', data: stats });
     } catch (err) {
       console.error('Monitor error:', err);
@@ -2240,9 +2257,28 @@ async function collectLocalSystemStats(settings) {
   return withDeviceCapacityThresholds(stats, raw, LOCAL_DEVICE_KEY);
 }
 
+/**
+ * 长窗口趋势查询（#7）：把 TSDB 的样本对齐成 /api/monitor/history 的形状。
+ *
+ * 具名函数而不是内联箭头：`refactor.test.js` 会静态解析 createXRouter 的注入键，
+ * 内联对象字面量里的冒号（metricName: undefined 之类）会被误判成依赖名。
+ */
+async function queryTsdbHistory({ rangeMs, limit }) {
+  const end = Date.now();
+  const start = end - rangeMs;
+  const { series } = await tsdb.store.queryRange({
+    metricName: undefined,   // 四个指标一起取
+    start,
+    end,
+    limit: Math.max(limit * 2, 2000),
+  });
+  return samplesToHistory(series, { limit });
+}
+
 app.use(createMonitorRouter({
   monitorHistory,
   ensureSettings: monitorSettingsView,
+  queryTsdbHistory,
   // statsCache 的 collect 由 index.js 提供：monitor.js 的 3s TTL / 单飞 / 失败退避不变，
   // 只是真正"采一次"的那一步换成了带设备覆盖的版本。
   statsCache: createStatsCache({ collect: ({ settings } = {}) => collectLocalSystemStats(settings) }),

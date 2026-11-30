@@ -12,6 +12,7 @@
  */
 import express from 'express';
 import { errorMessage } from '../errors.js';
+import { parseRange } from '../tsdb/history.js';
 import { execFileSync } from 'child_process';
 import * as si from 'systeminformation';
 import { queryHostGpu } from '../gpu-host-ssh.js';
@@ -374,7 +375,7 @@ export function createStatsCache({
   };
 }
 
-export default function createMonitorRouter({ monitorHistory, ensureSettings, statsCache }) {
+export default function createMonitorRouter({ monitorHistory, ensureSettings, statsCache, queryTsdbHistory }) {
   const router = express.Router();
   // 每个 router 实例一份缓存（生产只挂一次；测试里每次 startApp 都是干净的）
   const cache = statsCache || createStatsCache();
@@ -405,7 +406,7 @@ export default function createMonitorRouter({ monitorHistory, ensureSettings, st
     }
   });
 
-  router.get('/api/monitor/history', (req, res) => {
+  router.get('/api/monitor/history', async (req, res) => {
     NO_CACHE_HEADERS(res);
     // limit 必须是「正整数」才算数。原来直接 `parseInt(limit)`：
     // 传 `?limit=abc` → NaN → `slice(0, NaN)` = []，用户会以为历史记录丢了。
@@ -418,6 +419,21 @@ export default function createMonitorRouter({ monitorHistory, ensureSettings, st
     // 简化版（cpu/memory/disk/network 都是数字），前端 dataKey="cpu" 按数字画。
     // 数组响应体挂不了 demo 标记，所以逐条带 demo:true（同 /api/logs/files）。
     if (isDemoMode()) return res.json(demoMonitorHistory(limit));
+
+    // 长窗口（#7）：内存数组只有 1000 点（≈8.3 小时）且重启即失。
+    // 传 ?range=7d 这类就走 TSDB；不传保持原行为（读内存数组，零额外开销）。
+    const rangeMs = parseRange(req.query.range);
+    if (rangeMs && typeof queryTsdbHistory === 'function') {
+      try {
+        const history = await queryTsdbHistory({ rangeMs, limit });
+        // TSDB 里还没有数据（刚部署 / 保留期已过）时回退内存数组，
+        // 而不是返回空数组让前端显示「没有历史」。
+        if (history.length > 0) return res.json(history);
+      } catch (err) {
+        console.warn(`[Monitor] TSDB 历史查询失败，回退内存数组：${errorMessage(err)}`);
+      }
+    }
+
     const result = monitorHistory.slice(0, limit);
     res.json(result);
   });
