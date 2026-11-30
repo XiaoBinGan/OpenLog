@@ -32,6 +32,19 @@ export const COUNTER_METRICS = Object.freeze({
   networkTx: 'openlog_network_transmit_bytes_total',
 });
 
+
+/**
+ * 需要回读的全部指标名（gauge + counter）。
+ *
+ * 存在的意义：调用方要**按名字逐个查**，不能 `metricName: undefined` 一把抓 ——
+ * 全表扫会被 `:5m_avg/:5m_max` 这类降采样序列挤满（它们是独立序列，名字更长、
+ * id 更靠前），趋势指标一条都读不到。
+ */
+export const HISTORY_METRIC_NAMES = Object.freeze([
+  ...Object.values(HISTORY_METRICS),
+  ...Object.values(COUNTER_METRICS),
+]);
+
 /**
  * 把 `queryRange` 的结果按时间戳对齐成 history 数组。
  *

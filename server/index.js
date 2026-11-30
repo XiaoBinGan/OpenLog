@@ -39,7 +39,7 @@ import {
 } from './capacity-alerts.js';
 import { createTsdbSubsystem } from './tsdb/index.js';
 import { systemStatsToSamples } from './tsdb/self-metrics.js';
-import { samplesToHistory } from './tsdb/history.js';
+import { samplesToHistory, HISTORY_METRICS, COUNTER_METRICS, HISTORY_METRIC_NAMES } from './tsdb/history.js';
 import { createPrometheusRouter } from './routes/prometheus.js';
 import { validateQueryArgs as validateMetricQuery, summarizeQueryResult } from './tsdb/ai-tools.js';
 import { createEvaluator as createTsdbEvaluator } from './tsdb/promql-engine.js';
@@ -2287,12 +2287,25 @@ async function collectLocalSystemStats(settings) {
 async function queryTsdbHistory({ rangeMs, limit }) {
   const end = Date.now();
   const start = end - rangeMs;
-  const { series } = await tsdb.store.queryRange({
-    metricName: undefined,   // 四个指标一起取
-    start,
-    end,
-    limit: Math.max(limit * 2, 2000),
-  });
+  // ⚠️ 必须**按指标逐个查**，不能用 metricName: undefined 一把抓：
+  // 全表扫时 queryRange 会按 ts_series.id 顺序取，前 2000 行被 `:5m_avg/:5m_max`
+  // 这类降采样序列占满（243 上是几千个序列），趋势指标一条都读不到 ——
+  // 表现就是「TSDB 里明明有 3.5 万条样本，?range= 却永远回退内存数组」。
+  const series = [];
+  for (const metricName of HISTORY_METRIC_NAMES) {
+    try {
+      const r = await tsdb.store.queryRange({
+        metricName,
+        start,
+        end,
+        limit: Math.max(limit * 2, 2000),
+      });
+      if (Array.isArray(r.series)) series.push(...r.series);
+    } catch (err) {
+      // 单个指标查失败不影响其它指标（也别让整个 history 回退内存）
+      console.warn(`[Monitor] TSDB 查询 ${metricName} 失败：${errorMessage(err)}`);
+    }
+  }
   return samplesToHistory(series, { limit });
 }
 
