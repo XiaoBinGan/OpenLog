@@ -32,6 +32,7 @@ import { applyPatrolResults } from './patrol-cache.js';
 import gpuRouter from './routes/gpu.js';
 import skillsRouter from './routes/skills.js';
 import createMonitorRouter, { collectSystemStats, createStatsCache, memorySnapshot } from './routes/monitor.js';
+import { bootstrapServerPlugins, mountPluginRouters } from './plugins.js';
 import {
   LOCAL_DEVICE_KEY,
   capacitySettingsForDevice,
@@ -3498,6 +3499,15 @@ server.listen(PORT, HOST, async () => {
 
 // ─── GPU 监控路由（已抽到 server/routes/gpu.js）───────────────────────────
 app.use(gpuRouter);
+
+// ─── 插件路由（商业版，扩展点 3/4）────────────────────────────────────────
+// 位置是硬要求：所有开源路由之后、JSON 404 兜底之前。
+// 开源版 `mounted` 为空 → 这里什么都不挂，路由表与改动前逐项相等。
+await bootstrapServerPlugins();
+const pluginRouteCount = mountPluginRouters(app);
+if (pluginRouteCount > 0) {
+  console.log(`[plugins] 已挂载 ${pluginRouteCount} 个商业版路由组`);
+}
 
 /**
  * API 的 JSON 404 —— 必须注册在**所有**路由之后。
