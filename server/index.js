@@ -1876,10 +1876,31 @@ function startMonitor() {
 
       // 趋势落库（#7）：内存数组只有 1000 点（≈8.3 小时）且重启即失，
       // 这里同时写一份到 TSDB，让「上周五那次抖动」还能查回来。
-      // 不 await：写库失败不能拖慢采集节奏（每 30s 一次），也不该冒泡到外层的 catch。
+      //
+      // ⚠️ 必须喂 `systemStatsToSamples` 认得的**完整形状**（cpu 是对象、disk 是数组），
+      // 不能直接把上面那个简化 history 形状传进去：简化版的 cpu 是数字，
+      // systemStatsToSamples 读 `cpu.cores` 会得到 undefined，于是产不出样本、
+      // TSDB 永远是空的，`?range=` 每次都静默回退内存。
+      const tsdbStats = {
+        cpu: { load: cpu.currentLoad || 0, cores: cpu.cpus.map((c) => c.load) },
+        memory: (() => {
+          const snap = memorySnapshot(mem);
+          return {
+            used: snap.used,
+            total: snap.total,
+            free: snap.free,
+            available: snap.available,
+            percent: snap.percent,
+            basis: snap.basis,
+          };
+        })(),
+        disk: disks.map((d) => ({ name: d.mount, used: d.used, total: d.size, usePercent: d.use })),
+        network: network.map((n) => ({ iface: n.iface, rx: n.rx_sec, tx: n.tx_sec })),
+      };
+      // 不 await：写库失败不能拖慢采集节奏，也不该冒泡到外层的 catch。
       void (async () => {
         try {
-          await tsdb.store.writeSamples(systemStatsToSamples(stats));
+          await tsdb.store.writeSamples(systemStatsToSamples(tsdbStats));
         } catch (err) {
           // 只在第一次失败时提示，避免 TSDB 长期不可用时刷屏
           if (!startMonitor.__tsdbWarned) {

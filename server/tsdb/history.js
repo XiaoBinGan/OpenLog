@@ -10,12 +10,26 @@
  * 这里只做「多序列按时间对齐」这一件事，纯函数，便于单测。
  */
 
-/** TSDB 指标名 → history 字段 */
+/**
+ * TSDB 指标名 → history 字段（gauge：直接取值）
+ *
+ * 注意 network **不在这里**：self-metrics 导出的是
+ * `openlog_network_{receive,transmit}_bytes_total`（counter，累计字节），
+ * 要差分才能得到 bytes/s，见 COUNTER_METRICS。
+ */
 export const HISTORY_METRICS = Object.freeze({
   cpu: 'openlog_cpu_usage_percent',
   memory: 'openlog_memory_usage_percent',
   disk: 'openlog_disk_usage_percent',
-  network: 'openlog_network_bytes_per_second',
+});
+
+/**
+ * counter 指标：同一序列相邻两点求差分再除时间差 = 速率（bytes/s）。
+ * 首点没有前一个点，算不出速率 —— 跳过而不是填 0（填 0 会在曲线开头画一个假谷底）。
+ */
+export const COUNTER_METRICS = Object.freeze({
+  networkRx: 'openlog_network_receive_bytes_total',
+  networkTx: 'openlog_network_transmit_bytes_total',
 });
 
 /**
@@ -35,23 +49,56 @@ export function samplesToHistory(seriesList, opts = {}) {
     : 100;
 
   const fieldOf = new Map(Object.entries(HISTORY_METRICS).map(([field, metric]) => [metric, field]));
+  const counterOf = new Map(Object.entries(COUNTER_METRICS).map(([field, metric]) => [metric, field]));
   /** @type {Map<number, Record<string, number>>} */
   const byTs = new Map();
 
+  const bump = (t, field, v, mode = 'max') => {
+    const bucket = byTs.get(t) || {};
+    if (bucket[field] === undefined) bucket[field] = v;
+    else if (mode === 'sum') bucket[field] += v;
+    else bucket[field] = Math.max(bucket[field], v);
+    byTs.set(t, bucket);
+  };
+
   for (const series of Array.isArray(seriesList) ? seriesList : []) {
     if (!series || typeof series.name !== 'string') continue;
-    const field = fieldOf.get(series.name);
-    if (!field) continue;
-    for (const point of Array.isArray(series.points) ? series.points : []) {
-      const t = Number(point?.t);
-      const v = Number(point?.v);
-      if (!Number.isFinite(t) || !Number.isFinite(v)) continue;
-      const bucket = byTs.get(t) || {};
-      // 同一时间戳同一指标多条（多 label 序列）时取最大：监控里「最满的那块盘」
-      // 才是有意义的，取平均会把尖峰抹平
-      bucket[field] = bucket[field] === undefined ? v : Math.max(bucket[field], v);
-      byTs.set(t, bucket);
+    const points = (Array.isArray(series.points) ? series.points : [])
+      .map((p) => ({ t: Number(p?.t), v: Number(p?.v) }))
+      .filter((p) => Number.isFinite(p.t) && Number.isFinite(p.v))
+      .sort((a, b) => a.t - b.t);
+
+    const gaugeField = fieldOf.get(series.name);
+    if (gaugeField) {
+      for (const { t, v } of points) {
+        // 同一时间戳同一指标多条（多 label 序列，比如多块盘）时取最大：
+        // 监控里「最满的那块盘」才有意义，取平均会把尖峰抹平
+        bump(t, gaugeField, v, 'max');
+      }
+      continue;
     }
+
+    const counterField = counterOf.get(series.name);
+    if (counterField) {
+      for (let i = 1; i < points.length; i += 1) {
+        const dt = points[i].t - points[i - 1].t;
+        const dv = points[i].v - points[i - 1].v;
+        // counter 回绕 / 重置（进程重启、TSDB 重采样）会让 dv < 0，直接跳过这一段
+        if (dt <= 0 || dv < 0) continue;
+        bump(points[i].t, counterField, (dv / dt) * 1000, 'sum');
+      }
+    }
+  }
+
+  // 网络：rx + tx 合成一个吞吐（与内存数组里 `rx_sec + tx_sec` 的口径一致）
+  for (const [t, bucket] of byTs) {
+    const rx = bucket.networkRx;
+    const tx = bucket.networkTx;
+    if (rx === undefined && tx === undefined) continue;
+    bucket.network = (rx || 0) + (tx || 0);
+    delete bucket.networkRx;
+    delete bucket.networkTx;
+    byTs.set(t, bucket);
   }
 
   return [...byTs.entries()]
