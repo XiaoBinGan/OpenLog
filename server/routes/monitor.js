@@ -12,6 +12,7 @@
  */
 import express from 'express';
 import { errorMessage } from '../errors.js';
+import { emitHook } from '../plugins.js';
 import { execFileSync } from 'child_process';
 import * as si from 'systeminformation';
 import { queryHostGpu } from '../gpu-host-ssh.js';
@@ -217,6 +218,10 @@ export async function collectSystemStats(opts = {}) {
   const capacityAlerts = settings.capacityAlertEnabled === false
     ? []
     : evaluateCapacityAlerts({ memoryPercent, disks: diskList }, thresholds);
+  // 商业版扩展点：告警发出后通知（值班编排 / 指标上报）。只读，改不了告警本身。
+  if (capacityAlerts.length > 0) {
+    emitHook('alertRaised', capacityAlerts, { deviceKey: 'local', memoryPercent, disks: diskList });
+  }
 
   return {
     cpu: { load: cpu.currentLoad || 0, cores: cpu.cpus.map((c) => c.load) },

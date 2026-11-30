@@ -32,7 +32,7 @@ import { applyPatrolResults } from './patrol-cache.js';
 import gpuRouter from './routes/gpu.js';
 import skillsRouter from './routes/skills.js';
 import createMonitorRouter, { collectSystemStats, createStatsCache, memorySnapshot } from './routes/monitor.js';
-import { bootstrapServerPlugins, mountPluginRouters } from './plugins.js';
+import { bootstrapServerPlugins, mountPluginRouters, emitHook } from './plugins.js';
 import {
   LOCAL_DEVICE_KEY,
   capacitySettingsForDevice,
@@ -1636,6 +1636,9 @@ function saveLog(log, source = null) {
   logs.unshift(log);
   if (logs.length > 10000) logs.pop();  // Keep only last 10000 logs
   afterLogAppended(log, source, ensureSettings());
+  // 商业版扩展点：审计等行为挂在这里。没注册钩子时只做一次 Map.get（纳秒级），
+  // 钩子内部已逐个 try/catch，插件崩了不会影响日志采集。
+  emitHook('logIngested', log, source);
 }
 
 /**

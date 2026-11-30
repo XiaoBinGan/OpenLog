@@ -82,3 +82,74 @@ export async function bootstrapServerPlugins() {
 export function __resetPluginRoutersForTests() {
   mounted.length = 0;
 }
+
+/* ══════════════════════════════════════════════════════════════
+ * 钩子（扩展点 4/4）—— 商业版挂行为（审计 / RBAC / 指标），不改热路径代码
+ *
+ * 与路由/schema 不同，钩子挂在**热路径**上（saveLog 每条日志都走），所以：
+ *   1. 没注册钩子时 `emitHook` 只做一次 Map.get + 长度判断（纳秒级）；
+ *   2. **每个钩子独立 try/catch** —— 一个插件抛错不能让日志采集停摆；
+ *   3. 同步钩子不允许返回 Promise（防止有人在这里 await 大查询把采集拖慢），
+ *      需要异步就注册 `emitHookAsync` 那类，由调用方显式决定在哪让出。
+ * ══════════════════════════════════════════════════════════════ */
+
+/** 当前支持的钩子名（枚举，防止拼错后静默不触发） */
+export const HOOK_NAMES = Object.freeze([
+  'logIngested',   // (log, source) —— 日志进入内存缓冲后
+  'alertRaised',   // (alerts, ctx) —— 容量告警产生后（只读，改不了告警本身）
+]);
+
+const hooks = new Map();
+
+/**
+ * 注册一个钩子。
+ * @param {string} name HOOK_NAMES 之一
+ * @param {(…args: any[]) => void} fn 同步函数；返回 Promise 会被 warn 并忽略
+ */
+export function registerHook(name, fn) {
+  if (!HOOK_NAMES.includes(name)) {
+    throw new Error(`未知钩子: ${name}（可选: ${HOOK_NAMES.join(' / ')}）`);
+  }
+  if (typeof fn !== 'function') {
+    throw new Error(`钩子 ${name} 的处理函数必须是函数`);
+  }
+  const list = hooks.get(name);
+  if (list) list.push(fn);
+  else hooks.set(name, [fn]);
+}
+
+/**
+ * 同步触发（fire-and-forget）。
+ *
+ * 返回值恒为 undefined —— 钩子的语义是「通知」，不是「拦截」。
+ * 需要拦截（比如 RBAC 拒绝请求）应该用路由中间件，而不是钩子。
+ */
+export function emitHook(name, ...args) {
+  const list = hooks.get(name);
+  if (!list || list.length === 0) return;   // 零插件时的路径：一次 Map.get
+  for (const fn of list) {
+    try {
+      const ret = fn(...args);
+      if (ret && typeof ret.then === 'function') {
+        // 不让它变成未处理的 rejection，也不 block 调用方
+        ret.then(undefined, (err) => {
+          console.warn(`[plugins] 钩子 ${name} 异步失败（已忽略）：${err?.message || err}`);
+        });
+        console.warn(`[plugins] 钩子 ${name} 返回了 Promise —— 热路径钩子必须是同步的，已忽略其结果`);
+      }
+    } catch (err) {
+      // 关键：插件崩了不能影响主流程（日志采集、告警计算）
+      console.warn(`[plugins] 钩子 ${name} 执行失败（已隔离）：${err?.message || err}`);
+    }
+  }
+}
+
+/** 已注册的钩子名（测试与启动日志用） */
+export function getRegisteredHooks() {
+  return [...hooks.entries()].filter(([, list]) => list.length > 0).map(([name]) => name);
+}
+
+/** 测试用：清空钩子 */
+export function __resetHooksForTests() {
+  hooks.clear();
+}
