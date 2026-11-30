@@ -320,7 +320,19 @@ docker compose up -d --build
 > Docker 19.03 and older have neither (`docker: 'compose' is not a docker command.`) —
 > there, use `bash deploy/install.sh` (plain `docker run`, no compose needed).
 
-**B. Updating an existing instance (recommended for production)** — one command with backup,
+**B. Uninstalling** — three levels of severity, data is never touched by default:
+
+```bash
+bash deploy/uninstall.sh --list           # show what would be affected (touches nothing)
+bash deploy/uninstall.sh                  # stop the container only
+bash deploy/uninstall.sh --remove-container   # stop + remove container (data kept)
+bash deploy/uninstall.sh --purge --images     # remove container + data + images
+```
+
+The database container and the log volume are deliberately left alone (they may be shared with
+other instances); pass `--with-postgres` / `--purge-logs` to include them.
+
+**C. Updating an existing instance (recommended for production)** — one command with backup,
 health check and automatic rollback on failure:
 
 ```bash
