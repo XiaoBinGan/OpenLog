@@ -13,6 +13,81 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8').replace(/\r\n/g, '\n');
 
+describe('uninstall.sh —— 默认不删数据', () => {
+  const un = read('deploy/uninstall.sh');
+
+  /**
+   * 卸载最容易出事的地方不是「容器没删干净」，是「手一抖把生产库删了」。
+   * 所以默认级别必须是**只停容器**，删东西要显式升级。
+   */
+  it('默认级别是 stop（只停容器，不删数据）', () => {
+    expect(un).toMatch(/LEVEL="stop"/);
+    expect(un).toContain('只停止容器（数据、镜像、网络都保留）');
+  });
+
+  it('三级破坏程度都存在且逐级升级', () => {
+    expect(un).toContain('--remove-container');
+    expect(un).toContain('--purge');
+    // purge 必须额外确认，且提示不可恢复
+    expect(un).toContain('不可恢复');
+  });
+
+  it('--purge 在非交互环境必须 --yes（防脚本里误删）', () => {
+    expect(un).toContain('非交互环境必须显式传 --yes');
+    expect(un).toMatch(/\[ ! -t 0 \]/);
+  });
+
+  it('数据目录有内容时额外警告一次', () => {
+    expect(un).toContain('DATA_HAS_CONTENT');
+    expect(un).toContain('删除后**不可恢复**');
+  });
+
+  it('PG 容器与日志卷默认不动（可能被别的实例共用）', () => {
+    expect(un).toContain('PostgreSQL 容器未动');
+    expect(un).toMatch(/日志卷 \$LOGS_VOLUME 保留/);
+    expect(un).toContain('--with-postgres');
+    expect(un).toContain('--purge-logs');
+  });
+
+  it('--dry-run / --list 都不动线上', () => {
+    expect(un).toMatch(/DRY_RUN.*=.*1/);
+    expect(un).toContain('LIST_ONLY');
+    expect(un).toContain('[dry-run]');
+  });
+
+  it('只删 openlog:* 镜像（不碰其它项目）', () => {
+    expect(un).toMatch(/docker images 'openlog'/);
+  });
+});
+
+describe('MANUAL.md —— 快速上手与卸载章节', () => {
+  const manual = read('deploy/MANUAL.md');
+
+  it('有「快速上手」且提供三种部署路径', () => {
+    expect(manual).toContain('## 0. 快速上手');
+    expect(manual).toContain('本机试跑');
+    expect(manual).toContain('离线包部署');
+    expect(manual).toContain('远程一键部署');
+  });
+
+  it('快速上手给出「装完先看什么」的验证清单', () => {
+    expect(manual).toContain('/api/health');
+    expect(manual).toContain('/api/version');
+    expect(manual).toContain('healthy');
+  });
+
+  it('有「卸载」章节，且写明刻意不动的对象', () => {
+    expect(manual).toContain('## 13. 卸载');
+    expect(manual).toContain('刻意不动的三样东西');
+    expect(manual).toContain('uninstall.sh');
+  });
+
+  it('目录同时索引这两章', () => {
+    expect(manual).toMatch(/#13-卸载/);
+    expect(manual).toMatch(/#0-快速上手/);
+  });
+});
+
 describe('deploy.sh —— HAMi 能力自检', () => {
   const deploy = read('deploy/deploy.sh');
 
