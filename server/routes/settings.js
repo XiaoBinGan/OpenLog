@@ -187,6 +187,9 @@ export const SETTINGS_SCHEMA = {
   capacityAlertSnoozeMinutes: { type: 'number', integer: true, label: '告警静默分钟数', min: 0, max: 10080 },
   // 连接池排队告警阈值（占 max 的百分比）：只在 PG/MySQL 生效，SQLite 无连接池
   capacityAlertPoolWaitPercent: { type: 'number', label: '连接池排队告警阈值（%）', min: 1, max: 100 },
+  // 额外的加速卡资源键（k8s 扩展资源名）。内置已覆盖 17 家（含国产全部主流卡），
+  // 这里是给「未列出的新卡 / 私有发行版」留的口子：加进来说明书，不用改代码。
+  acceleratorExtraResourceKeys: { type: 'stringArray', label: '额外加速卡资源键' },
   /**
    * 按设备覆盖阈值：`{ "local": { "memoryPercent": 95 }, "remote:<serverId>": { "diskPercent": 85 } }`
    *
@@ -691,6 +694,7 @@ export default function createSettingsRouter({
   restartContainerPatrol,
   restartContainerLogWatch,
   startMonitor,
+  applyAcceleratorResourceKeys,
 }) {
   const router = express.Router();
 
@@ -785,6 +789,11 @@ export default function createSettingsRouter({
 
     if (touched('refreshInterval')) {
       startMonitor();
+    }
+
+    // 加速卡资源键：改了要立刻生效（否则要重启进程才认识新卡）
+    if (touched('acceleratorExtraResourceKeys')) {
+      applyAcceleratorResourceKeys?.(ensureSettings().acceleratorExtraResourceKeys);
     }
 
     // 注意：这里曾写作 res.json({ success: true, settings })，引用了一个只有

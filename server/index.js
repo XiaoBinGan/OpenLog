@@ -38,6 +38,7 @@ import {
   withDeviceCapacityThresholds,
 } from './capacity-alerts.js';
 import { createTsdbSubsystem } from './tsdb/index.js';
+import { setExtraResourceKeys } from './infra/accelerator/generic.js';
 import { systemStatsToSamples } from './tsdb/self-metrics.js';
 import { samplesToHistory, HISTORY_METRIC_NAMES } from './tsdb/history.js';
 import { createPrometheusRouter } from './routes/prometheus.js';
@@ -976,6 +977,9 @@ const defaultSettings = {
   // 连接池排队告警阈值（% of max）：waiting 超过它就告警。池打满时 CPU/磁盘都正常，
   // 没有这条只能看到「服务不响应」，排查方向会错。
   capacityAlertPoolWaitPercent: 20,
+  // 额外加速卡资源键：内置白名单已含 17 家（NVIDIA / AMD / 昇腾 / 沐曦 / 天数 /
+  // 摩尔线程 / 寒武纪 / 海光 / 燧原 / 昆仑芯 / 壁仞 / Graphcore），这里是给新卡留的口子。
+  acceleratorExtraResourceKeys: [],
   // 按设备覆盖阈值：`{ "local": { "memoryPercent": 95 }, "remote:<serverId>": { "diskPercent": 85 } }`。
   // 空对象 = 所有设备都用上面两个全局值。键的口径与前端 utils/monitorSnapshot.ts 的
   // monitorDeviceKey() 一致，服务端在 capacity-alerts.js 里按同一个键查。
@@ -2481,9 +2485,27 @@ app.use(lazyRouter(createApiMonitorRouter, () => ({
 // ============================================================
 // 配置读写 —— 已抽到 server/routes/settings.js
 // ============================================================
+/**
+ * 把设置里的额外加速卡资源键同步给适配器层。
+ *
+ * 为什么用回调而不是让 settings.js 直接 import：白名单在
+ * `infra/accelerator/generic.js`，settings.js 是路由层 —— 反过来依赖会形成
+ * 「基础模块 ← 路由」的环。启动时调一次，PUT 后再调一次即可。
+ */
+function applyAcceleratorResourceKeys(keys) {
+  try {
+    setExtraResourceKeys(keys);
+  } catch (err) {
+    console.warn(`[Accelerator] 额外资源键应用失败（沿用内置白名单）：${errorMessage(err)}`);
+  }
+}
+// 启动即应用（默认空数组；用户配了设置项后 PUT 会再调一次）
+applyAcceleratorResourceKeys(ensureSettings()?.acceleratorExtraResourceKeys);
+
 app.use(createSettingsRouter({
   ensureSettings, saveSettings, startLogWatcher,
   restartDockerEventWatch, restartContainerPatrol, restartContainerLogWatch, startMonitor,
+  applyAcceleratorResourceKeys,
 }));
 
 // ============================================================
