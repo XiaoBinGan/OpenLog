@@ -5,6 +5,7 @@ import { RemoteProvider } from './contexts/RemoteContext';
 import { DeviceProvider } from './contexts/DeviceContext';
 import { ToastProvider } from './contexts/ToastContext';
 import { AnalysisProvider } from './contexts/AnalysisContext';
+import { usePluginPages } from './plugins';
 
 /**
  * 路由级懒加载。
@@ -32,6 +33,9 @@ const GPU = lazy(() => import('./pages/GPU'));
 /** 页面切换时的占位（放在 Layout 的 Outlet 里，外壳不闪） */
 
 function App() {
+  // 插件页面（商业版）：没有插件时是空数组，下面的 map 不产出任何 Route，
+  // 路由表与改动前逐项相等。
+  const pluginPages = usePluginPages();
   return (
     <BrowserRouter>
       <ToastProvider>
@@ -60,6 +64,9 @@ function App() {
                       Outlet 渲染成空 —— 用户看到的是侧边栏加一片全白，
                       既不知道页面不存在，也没有任何可点的东西。
                       导航到监控页比显示空页面有用，且不打断当前工作。 */}
+                  {pluginPages.map((page) => (
+                    <Route key={page.path} path={page.path} element={<page.component />} />
+                  ))}
                   <Route path="*" element={<Navigate to="/monitor" replace />} />
                 </Route>
               </Routes>

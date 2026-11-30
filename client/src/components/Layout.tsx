@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useCallback, Suspense } from 'react';
 import { Outlet, NavLink, useNavigate, useLocation } from 'react-router-dom';
+import { usePluginPages } from '../plugins';
 import { AssistantProvider } from '../contexts/AssistantContext';
 import { useToast } from '../contexts/ToastContext';
 import { apiFetch } from '../api/client';
@@ -47,6 +48,11 @@ const navItems = [
 ];
 
 function LayoutContent() {
+  // 插件页面（商业版）：没有插件时数组为空，侧栏渲染结果与改动前一致
+  const pluginPages = usePluginPages();
+  const allNavItems = pluginPages.length
+    ? [...navItems, ...pluginPages.map((p) => ({ path: p.path, icon: p.icon, label: p.label }))]
+    : navItems;
   // 演示横幅通栏置顶、不属于任何模块：下面的 fixed 元素要整体下移 32px（h-8）
   const { demo } = useDemoMode();
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -293,7 +299,7 @@ function LayoutContent() {
           
           {/* Navigation */}
           <nav className="flex-1 px-2 py-4 space-y-1">
-            {navItems.map((item) => (
+            {allNavItems.map((item) => (
               // 侧边栏折叠时文字节点不渲染，只剩图标 —— 给链接一个稳定的可访问名
               <NavLink
                 key={item.path}
@@ -357,7 +363,7 @@ function LayoutContent() {
           {/* Device Selector (mobile) - removed as per user request */}
           
           <nav className="flex-1 px-2 py-4 space-y-1">
-            {navItems.map((item) => (
+            {allNavItems.map((item) => (
               <NavLink
                 key={item.path}
                 to={item.path}
