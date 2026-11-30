@@ -225,7 +225,7 @@ export function alertKey(kind, name) {
  * @param {object} [input.overrides] capacityAlertOverrides
  * @param {object} [thresholds] 全局阈值
  * @param {{deviceKey?: string, overrides?: object}} [options] 设备标识 / 覆盖表
- * @returns {Array<{key: string, kind: 'memory'|'disk', name: string, percent: number,
+ * @returns {Array<{key: string, kind: 'memory'|'disk'|'pool', name: string, percent: number,
  *   threshold: number, level: 'critical'|'warning', title: string, detail: string,
  *   memoryThreshold: number, diskThreshold: number,
  *   thresholdSource: 'device'|'global', deviceKey: string}>}
@@ -234,7 +234,15 @@ export function evaluateCapacityAlerts(input, thresholds, options = {}) {
   const deviceKey = options?.deviceKey ?? input?.deviceKey;
   const overrides = options?.overrides ?? input?.overrides;
   const resolved = resolveThresholdsForDevice(thresholds, overrides, deviceKey);
-  const t = { memoryPercent: resolved.memoryPercent, diskPercent: resolved.diskPercent };
+  const t = {
+    memoryPercent: resolved.memoryPercent,
+    diskPercent: resolved.diskPercent,
+    // 连接池排队比例阈值（%）：默认 20%。没有按设备覆盖 —— 池是进程级的，
+    // 和设备无关，覆盖它只会让语义混乱。
+    poolWaitPercent: Number.isFinite(Number(thresholds?.poolWaitPercent))
+      ? Number(thresholds.poolWaitPercent)
+      : 20,
+  };
   const common = {
     memoryThreshold: resolved.memoryPercent,
     diskThreshold: resolved.diskPercent,
@@ -283,6 +291,37 @@ export function evaluateCapacityAlerts(input, thresholds, options = {}) {
       title: `磁盘 ${name} 空间不足`,
       detail: `当前 ${round1(pct)}%，已超过阈值 ${t.diskPercent}%`,
     });
+  }
+
+  // 连接池水位（#1）：只有池型数据库（PG / MySQL）会传 dbPool，SQLite 传 null 直接跳过。
+  // 为什么值得单列一条：池打满时接口全部卡在「等连接」上，但 CPU/内存/磁盘都正常 ——
+  // 没有这条告警，运维只会看到「服务没挂但不响应」，排查会从错误的方向开始。
+  const pool = input?.dbPool;
+  if (pool && Number.isFinite(Number(pool.max)) && Number(pool.max) > 0) {
+    const max = Number(pool.max);
+    const total = Number.isFinite(Number(pool.total)) ? Number(pool.total) : null;
+    const waiting = Number.isFinite(Number(pool.waiting)) ? Number(pool.waiting) : 0;
+    const waitPercent = (waiting / max) * 100;
+    const waitThreshold = t.poolWaitPercent;
+    // 判定：排队比例到阈值 → 告警；池真的满了且有人在等 → critical（新请求一律超时）
+    const poolFull = total !== null && total >= max;
+    if (waiting > 0 && waitPercent >= waitThreshold) {
+      const critical = poolFull || waitPercent >= 50;
+      out.push({
+        key: alertKey('pool'),
+        kind: 'pool',
+        name: '数据库连接池',
+        percent: round1(waitPercent),
+        threshold: waitThreshold,
+        ...common,
+        thresholdSource: resolved.source.memory, // 池阈值暂无按设备覆盖，跟随全局来源
+        level: critical ? 'critical' : 'warning',
+        title: poolFull ? '数据库连接池已满' : '数据库连接池排队',
+        detail: poolFull
+          ? `连接池 ${total}/${max} 已满，${waiting} 个请求在排队 —— 调大 OPENLOG_PG_POOL_MAX 或排查慢查询`
+          : `${waiting}/${max} 个请求在排队（${round1(waitPercent)}%），超过阈值 ${waitThreshold}%`,
+      });
+    }
   }
 
   // 严重的排前面：一次弹出多条时，用户先看到最要紧的

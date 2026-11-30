@@ -875,6 +875,9 @@ app.get('/api/health', (req, res) => {
     // /api/logs/history 恒为 0 时没人知道是「没开持久化」还是「写库一直失败」。
     // 这里不新增顶层字段语义，只追加一个独立对象，老客户端按原字段解析不受影响。
     logPersistence: (() => { try { return getLogPersistenceHealth(); } catch { return { ok: false, lastError: 'health 读取失败', failedCount: 0 }; } })(),
+    // 连接池水位（#1）：池打满时接口会全部卡在「等连接」，但 CPU/内存/磁盘都正常 ——
+    // 没有这个字段，运维只能看到「服务没挂但不响应」。SQLite 下为 null（没有池）。
+    dbPool: (() => { try { return getDbInfo()?.pool ?? null; } catch { return null; } })(),
   });
 });
 
@@ -968,6 +971,9 @@ const defaultSettings = {
   capacityAlertMemoryPercent: 90,
   capacityAlertDiskPercent: 80,
   capacityAlertSnoozeMinutes: 60,
+  // 连接池排队告警阈值（% of max）：waiting 超过它就告警。池打满时 CPU/磁盘都正常，
+  // 没有这条只能看到「服务不响应」，排查方向会错。
+  capacityAlertPoolWaitPercent: 20,
   // 按设备覆盖阈值：`{ "local": { "memoryPercent": 95 }, "remote:<serverId>": { "diskPercent": 85 } }`。
   // 空对象 = 所有设备都用上面两个全局值。键的口径与前端 utils/monitorSnapshot.ts 的
   // monitorDeviceKey() 一致，服务端在 capacity-alerts.js 里按同一个键查。
@@ -2225,7 +2231,12 @@ const monitorSettingsView = () => capacitySettingsForDevice(ensureSettings(), LO
  */
 async function collectLocalSystemStats(settings) {
   const raw = settings || ensureSettings() || {};
-  const stats = await collectSystemStats({ settings: capacitySettingsForDevice(raw, LOCAL_DEVICE_KEY) });
+  // dbInfo 由这里注入（monitor.js 不直接 import db 模块，避免循环依赖）：
+  // 连接池水位要和 CPU/内存来自同一次采样，否则池满的瞬间会漏判。
+  const stats = await collectSystemStats({
+    settings: capacitySettingsForDevice(raw, LOCAL_DEVICE_KEY),
+    dbInfo: () => { try { return getDbInfo(); } catch { return null; } },
+  });
   return withDeviceCapacityThresholds(stats, raw, LOCAL_DEVICE_KEY);
 }
 

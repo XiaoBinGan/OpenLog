@@ -46,7 +46,7 @@
 /** 一条告警的最小形状（与 server/capacity-alerts.js 对齐） */
 export interface CapacityAlert {
   key: string;
-  kind: 'memory' | 'disk';
+  kind: 'memory' | 'disk' | 'pool';
   name: string;
   percent: number;
   /** 本条告警**实际生效**的阈值（= 下面按 kind 取到的 memoryThreshold / diskThreshold） */

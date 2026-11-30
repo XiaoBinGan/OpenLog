@@ -185,6 +185,8 @@ export const SETTINGS_SCHEMA = {
   capacityAlertMemoryPercent: { type: 'number', label: '内存告警阈值（%）', min: 1, max: 100 },
   capacityAlertDiskPercent: { type: 'number', label: '磁盘告警阈值（%）', min: 1, max: 100 },
   capacityAlertSnoozeMinutes: { type: 'number', integer: true, label: '告警静默分钟数', min: 0, max: 10080 },
+  // 连接池排队告警阈值（占 max 的百分比）：只在 PG/MySQL 生效，SQLite 无连接池
+  capacityAlertPoolWaitPercent: { type: 'number', label: '连接池排队告警阈值（%）', min: 1, max: 100 },
   /**
    * 按设备覆盖阈值：`{ "local": { "memoryPercent": 95 }, "remote:<serverId>": { "diskPercent": 85 } }`
    *

@@ -17,7 +17,7 @@
  * 抑制逻辑是「这台浏览器上谁在什么时候关过」，多标签页/多用户不该互相影响。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, HardDrive, MemoryStick, ShieldAlert } from 'lucide-react';
+import { AlertTriangle, Database, HardDrive, MemoryStick, ShieldAlert } from 'lucide-react';
 import { apiFetch } from '../api/client';
 import {
   DEFAULT_SNOOZE_MINUTES,
@@ -262,7 +262,9 @@ export default function CapacityAlertModal({
               <div className="flex-shrink-0 w-7 h-7 rounded-lg bg-dark-700/60 flex items-center justify-center text-dark-300">
                 {a.kind === 'memory'
                   ? <MemoryStick className="w-4 h-4" />
-                  : <HardDrive className="w-4 h-4" />}
+                  : a.kind === 'pool'
+                    ? <Database className="w-4 h-4" />
+                    : <HardDrive className="w-4 h-4" />}
               </div>
               <div className="min-w-0 flex-1">
                 <div className="flex items-baseline gap-2 flex-wrap">
