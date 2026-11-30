@@ -39,7 +39,7 @@ import {
 } from './capacity-alerts.js';
 import { createTsdbSubsystem } from './tsdb/index.js';
 import { systemStatsToSamples } from './tsdb/self-metrics.js';
-import { samplesToHistory, HISTORY_METRICS, COUNTER_METRICS, HISTORY_METRIC_NAMES } from './tsdb/history.js';
+import { samplesToHistory, HISTORY_METRIC_NAMES } from './tsdb/history.js';
 import { createPrometheusRouter } from './routes/prometheus.js';
 import { validateQueryArgs as validateMetricQuery, summarizeQueryResult } from './tsdb/ai-tools.js';
 import { createEvaluator as createTsdbEvaluator } from './tsdb/promql-engine.js';

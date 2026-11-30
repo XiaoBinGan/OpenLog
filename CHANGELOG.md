@@ -5,6 +5,61 @@
 
 ---
 
+## v1.7.9 — 2026-11-30
+
+路线图里「近期」的两项，都完成并真机验证。
+
+### #1 连接池水位接入健康检查与容量告警
+
+`db/index.js` 的 `getDbInfo()` 早就算出了 `total/idle/waiting/max`，但只有 `/api/db/info` 用到 ——
+容量告警只看内存和磁盘。池打满时接口全部卡在「等连接」上，而 CPU / 内存 / 磁盘都正常，
+运维只能看到「服务没挂但不响应」，排查方向会从错误的地方开始。
+
+- 新告警类型 `kind: 'pool'`：排队比例 ≥ 阈值（默认 20%）→ warning；池满或排队 ≥50% → critical
+- `waiting = 0` 一律不告警（请求都拿到了连接）；`max` 缺失/0/非数字直接跳过（不除零）
+- 池是进程级，**不受按设备阈值覆盖影响**
+- 新设置键 `capacityAlertPoolWaitPercent`（1–100，默认 20）
+- `/api/health` 新增 `dbPool` 字段（SQLite 下为 `null`，不是 0）
+- 弹窗用 Database 图标区分
+
+243 实测：`dbPool: {total: 3, idle: 3, waiting: 0, max: 10}`，与 `/api/db/info` 一致。
+
+### #7 监控趋势落库与长窗口回读
+
+`monitorHistory` 是内存数组：上限 1000 点 × 每 30s ≈ 8.3 小时，**重启即失**。
+而 `server/tsdb/` 一整套（store / promql / retention）早就在跑，只是只写自身指标。
+
+- `startMonitor` 每轮同时写一份 `systemStatsToSamples` 到 TSDB（不 await，失败只 warn 一次）
+- 新增 `server/tsdb/history.js`：多序列按时间戳对齐成 history 形状
+  - 最新在前；缺失指标留 `undefined` 而不是 0（填 0 会在曲线上画假归零尖峰）
+  - 同时间戳多序列取**最大**（最满的那块盘才有意义）
+  - `network` 是 counter（`*_total`），相邻点差分得 bytes/s；首点跳过、回绕（dv<0）跳过
+- `/api/monitor/history?range=7d` 走 TSDB；不传 range 保持原行为（读内存，零额外开销）；
+  TSDB 空/抛错**回退内存数组**（不能让前端显示「历史没了」）
+
+243 实测：`?range=1h` 返回 `disk` 为数字（49.08）来自 TSDB，内存数组那条仍是数组形状。
+
+### 三个只有真机才暴露的问题（都已修）
+
+这三处值得单独记，因为单测全绿时它们都没被发现：
+
+1. **写入形状错**：`startMonitor` 把简化后的 history 形状（`cpu` 是数字）喂给
+   `systemStatsToSamples`，而它读 `cpu.cores` —— cpu/disk 全部产不出样本，只有 3 个 memory 样本落库。
+   实测修前 3 个样本 / 修后 15 个。
+2. **字段名错**：`store.queryRange` 输出 `{ ts, value }`，转换函数读的是 `{ t, v }`，
+   每个点都被判成非法值过滤掉。现兼容两种。
+3. **查询方式错**：用 `metricName: undefined` 全表扫时按 `ts_series.id` 取前 2000 行，
+   被 `:5m_avg/:5m_max` 降采样序列占满（243 上几千个），趋势指标一条读不到。
+   改为按指标名逐个查。
+
+教训：**消费别人输出的函数，测试夹具要取自真实输出**，否则夹具和实现共享同一个错误假设。
+
+### 验证
+
+- 全量 **4792 通过 + 1 跳过**（225 文件）；server/client lint 0；build ✅
+- 新增用例 40 条（池告警 11 / 趋势转换 15 / history 接口 6 / 其他）
+- 真机：池水位字段、`?range=1h` 走 TSDB、内存数组不受影响
+
 ## v1.7.8 — 2026-11-30
 
 ### 打包脚本：构建前检查 Docker 虚拟磁盘
