@@ -257,21 +257,21 @@ export const SETTINGS_SCHEMA = {
 };
 
 /* ══════════════════════════════════════════════════════════════
- * 一·五、插件 schema 注册（商业版扩展点 2/4）
+ * 一·五、插件 schema 注册（第三方插件扩展点 2/4）
  *
- * 为什么需要：商业版要加设置项（多租户 / 审计保留期 / 值班策略），但不能改这个文件 ——
+ * 为什么需要：第三方插件要加设置项（多租户 / 审计保留期 / 值班策略），但不能改这个文件 ——
  * 一改就要跟开源版的每次 schema 变更做手工 merge，那就退化成 fork 了。
  *
  * 三条约束：
  *   1. **没注册插件时 `getSettingsSchema()` 返回的就是 `SETTINGS_SCHEMA` 本体**
  *      （引用相等，零拷贝、零开销，行为与改动前逐字节相同）；
- *   2. 插件键必须以 `enterprise.` 开头 —— 否则超市版可以覆盖 `logPersistenceLevels`
+ *   2. 插件键必须以 `plugin.` 开头 —— 否则第三方插件可以覆盖 `logPersistenceLevels`
  *      这类开源键，把校验规则换掉；
  *   3. 插件声明的 type 必须是已知校验器，否则在**注册期**就报错，而不是等到用户保存时才 500。
  * ══════════════════════════════════════════════════════════════ */
 
-/** 商业版设置键前缀 */
-export const PLUGIN_SETTINGS_PREFIX = 'enterprise.';
+/** 第三方插件设置键前缀 */
+export const PLUGIN_SETTINGS_PREFIX = 'plugin.';
 
 /** 插件注册的 schema 条目（key → rule） */
 const pluginSchemaEntries = new Map();
@@ -280,8 +280,8 @@ let mergedSchema = SETTINGS_SCHEMA;
 let mergedKeys = null;
 
 /**
- * 注册商业版设置项。
- * @param {Record<string, object>} entries 形如 `{ 'enterprise.auditRetentionDays': { type: 'number', ... } }`
+ * 注册第三方插件设置项。
+ * @param {Record<string, object>} entries 形如 `{ 'plugin.auditRetentionDays': { type: 'number', ... } }`
  */
 export function registerSettingsSchema(entries) {
   if (!entries || typeof entries !== 'object') return;

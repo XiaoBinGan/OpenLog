@@ -1,14 +1,14 @@
 /**
- * 插件路由注册（扩展点 3/4）—— 商业版加接口而不改 server/index.js。
+ * 插件路由注册（扩展点 3/4）—— 第三方插件加接口而不改 server/index.js。
  *
- * 为什么需要：商业版要加 `/api/enterprise/audit/export` 这类接口。现在的做法是
+ * 为什么需要：第三方插件要加 `/api/plugins/audit/export` 这类接口。现在的做法是
  * 在 index.js 里再 `app.use(createXRouter(...))` 一行 —— 改开源文件就是 fork。
  *
  * 三条约束（都是踩过的坑换来的）：
  *   1. **挂载点固定在所有开源路由之后、JSON 404 兜底之前**。
  *      v1.7.6 踩过：404 兜底放在 createRemoteRouter 之后，结果单独挂在文件末尾的
  *      GPU 路由全部 404；所以插件路由也必须显式排在 GPU 之后。
- *   2. **前缀只允许 /api/enterprise**：防止插件抢 `/api/logs`、`/api/settings` 这类
+ *   2. **前缀只允许 /api/plugins**：防止插件抢 `/api/logs`、`/api/settings` 这类
  *      已有路由。Express 是按注册顺序匹配的，抢到了就是静默替换，排查成本极高
  *      （docker 的 `/:sourceId/:containerId/:op` 抢过专用路由，就是这么坏的）。
  *   3. **没插件时整条链路是空循环**：`mountPluginRouters` 对空数组什么都不做，
@@ -16,13 +16,13 @@
  */
 
 /** 插件路由允许的挂载前缀 */
-export const PLUGIN_ROUTE_PREFIX = '/api/enterprise';
+export const PLUGIN_ROUTE_PREFIX = '/api/plugins';
 
 const mounted = [];
 
 /**
  * 注册一个插件路由。
- * @param {string} mountPath 必须以 /api/enterprise 开头
+ * @param {string} mountPath 必须以 /api/plugins 开头
  * @param {import('express').Router} router
  */
 export function registerPluginRouter(mountPath, router) {
@@ -54,18 +54,18 @@ export function getPluginRouteMounts() {
 }
 
 /**
- * 引导商业版服务端模块。
+ * 引导第三方插件服务端模块。
  *
- * 开源版：`OPENLOG_ENTERPRISE` 不是 1 → 直接返回，连 import 都不尝试。
- * 商业版：加载私有包，由它调用 registerPluginRouter / registerSettingsSchema。
+ * 开源版：`OPENLOG_PLUGINS` 不是 1 → 直接返回，连 import 都不尝试。
+ * 第三方插件：加载私有包，由它调用 registerPluginRouter / registerSettingsSchema。
  *
  * 加载失败只 warn —— 商业模块挂掉不能让开源核心起不来。
  */
 export async function bootstrapServerPlugins() {
-  if (process.env.OPENLOG_ENTERPRISE !== '1') return false;
+  if (process.env.OPENLOG_PLUGINS !== '1') return false;
   try {
     // 变量 specifier：开源版构建/运行时不需要解析这个包
-    const specifier = '@openlog/enterprise-server';
+    const specifier = '@openlog/plugins-server';
     const mod = await import(/* webpackIgnore: true */ specifier);
     const register = mod?.registerPlugin ?? mod?.default;
     if (typeof register === 'function') {
@@ -73,7 +73,7 @@ export async function bootstrapServerPlugins() {
     }
     return true;
   } catch (err) {
-    console.warn(`[plugins] 商业版服务端模块加载失败，按开源版继续运行：${err?.message || err}`);
+    console.warn(`[plugins] 第三方插件服务端模块加载失败，按开源版继续运行：${err?.message || err}`);
     return false;
   }
 }
@@ -84,7 +84,7 @@ export function __resetPluginRoutersForTests() {
 }
 
 /* ══════════════════════════════════════════════════════════════
- * 钩子（扩展点 4/4）—— 商业版挂行为（审计 / RBAC / 指标），不改热路径代码
+ * 钩子（扩展点 4/4）—— 第三方插件挂行为（审计 / RBAC / 指标），不改热路径代码
  *
  * 与路由/schema 不同，钩子挂在**热路径**上（saveLog 每条日志都走），所以：
  *   1. 没注册钩子时 `emitHook` 只做一次 Map.get + 长度判断（纳秒级）；

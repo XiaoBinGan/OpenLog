@@ -1,7 +1,7 @@
 /**
- * 插件页面注册表 —— 开源版与商业版共用的一条扩展点。
+ * 插件页面注册表 —— 开源版与第三方插件共用的一条扩展点。
  *
- * 为什么需要：商业版（多租户 / 审计导出 / 值班编排 / SLO）要加页面，但**不能改开源核心**，
+ * 为什么需要：第三方插件（多租户 / 审计导出 / 值班编排 / SLO）要加页面，但**不能改开源核心**，
  * 否则每次开源版更新都要手工 merge（那就退化成 fork 了）。
  *
  * 设计约束：
@@ -9,13 +9,13 @@
  *      App.tsx / Layout.tsx 走的是原来的分支，连代码都不进；
  *   2. **插件页必须自带懒加载** —— 注册表不 import 任何企业组件，避免把私有代码
  *      拖进开源 bundle；组件由插件自己在注册时用 `lazy()` 包好；
- *   3. **路径前缀受限** —— 只允许注册在 `/enterprise` 下，防止插件抢占 `/logs`、`/infra`
+ *   3. **路径前缀受限** —— 只允许注册在 `/plugins` 下，防止插件抢占 `/logs`、`/infra`
  *      这类已有路由（Express 那边就出过「通用 :op 抢专用路由」的坑）。
  */
 import { useSyncExternalStore, type ComponentType } from 'react';
 
 export interface PluginPage {
-  /** 必须是 `/enterprise/...`，见 ALLOWED_PREFIX */
+  /** 必须是 `/plugins/...`，见 ALLOWED_PREFIX */
   path: string;
   /** 侧栏文案（中文） */
   label: string;
@@ -25,7 +25,7 @@ export interface PluginPage {
   component: ComponentType;
 }
 
-const ALLOWED_PREFIX = '/enterprise';
+const ALLOWED_PREFIX = '/plugins';
 
 let pages: PluginPage[] = [];
 const listeners = new Set<() => void>();

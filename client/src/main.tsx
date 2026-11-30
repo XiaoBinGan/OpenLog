@@ -21,7 +21,7 @@ async function start() {
   bootstrapAuth()
   // 插件必须在首次渲染前注册完：路由表在 App 挂载时就确定了，
   // 晚注册的页面只能靠 useSyncExternalStore 触发重渲染（兜底，不是主路径）。
-  // 开源版这里是空操作（VITE_OPENLOG_ENTERPRISE 不是 1，分支被 tree-shake）。
+  // 开源版这里是空操作（VITE_OPENLOG_PLUGINS 不是 1，分支被 tree-shake）。
   await bootstrapPlugins()
   try {
     await whenTokenReady()
