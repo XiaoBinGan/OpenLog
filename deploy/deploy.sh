@@ -414,3 +414,40 @@ echo "  地址:     http://<host>:$APP_PORT/"
 echo "  访问令牌: ${ACCESS_TOKEN:-（见 $DATA_DIR/.auth_token）}"
 echo "  回滚镜像: ${PREV_IMAGE:-无}"
 echo "  状态文件: $STATE_FILE"
+
+# HAMi 自检放在最后：它需要 ACCESS_TOKEN（上一段刚解析完），且失败不影响部署结论
+# ─── HAMi 能力自检（不阻断部署）────────────────────────────────────────
+# OpenLog 是纯读集群：**不安装** HAMi，也不接管 GPU 调度（那是 device-plugin +
+# scheduler 的事）。装不装 HAMi 只影响「vGPU 分配」和「算力实测」两列：
+#   有 → 2048/16384、实测走 scheduler:9395
+#   没有 → 显示「—」，其余功能不受影响
+# 这里只做一次探测并给出中文提示，避免用户看到「—」以为装坏了。
+# 任何失败（接口不通 / 没配集群 / 没开 K8S_INFRA）都静默跳过 —— 自检不能变成新的失败点。
+check_hami_support() {
+  local tok clusters cid usage
+  tok="${ACCESS_TOKEN:-}"
+  [ -n "$tok" ] || return 0
+  # HAMi 状态挂在**集群维度**：先取集群列表，没有集群就直接跳过（自检不适用于纯 Docker 部署）。
+  # 端点必须是 /api/k8s/clusters/:id/usage —— 不是 /api/k8s/usage（那个路径不存在）。
+  clusters="$(http_get "http://127.0.0.1:$APP_PORT/api/k8s/clusters" "$tok" 2>/dev/null || true)"
+  [ -n "$clusters" ] || return 0
+  cid="$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<< "$clusters" | head -1)"
+  [ -n "$cid" ] || return 0
+  usage="$(http_get "http://127.0.0.1:$APP_PORT/api/k8s/clusters/$cid/usage" "$tok" 2>/dev/null || true)"
+  [ -n "$usage" ] || return 0
+  # 只看带 available 字段的响应；其它形状（403/空）一律当作「不适用」
+  if ! grep -q '"available"' <<< "$usage"; then
+    return 0
+  fi
+  if grep -q '"available":true' <<< "$usage"; then
+    echo "  ✅ HAMi：已接入（vGPU 分配与算力实测可用）"
+    return 0
+  fi
+  local reason
+  reason="$(sed -n 's/.*"reason":"\([^"]*\)".*/\1/p' <<< "$usage" | head -1)"
+  echo "  ⚠️  HAMi：未检测到（${reason:-集群没有 hami.io/* 注解}）"
+  echo "     影响：vGPU 分配列与算力实测显示「—」，其余功能不受影响。"
+  echo "     需要 vGPU 视图时：先装 HAMi device-plugin，再参考 deploy/k8s/cluster/README.md"
+}
+
+check_hami_support

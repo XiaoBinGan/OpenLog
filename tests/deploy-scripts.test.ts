@@ -13,6 +13,54 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8').replace(/\r\n/g, '\n');
 
+describe('deploy.sh —— HAMi 能力自检', () => {
+  const deploy = read('deploy/deploy.sh');
+
+  /**
+   * OpenLog 纯读集群，**不安装** HAMi。装不装只影响 vGPU 分配列与算力实测。
+   * 自检的作用是：用户看到「—」时能知道是「集群没有 HAMi」而不是「装坏了」。
+   */
+  it('提供自检函数并在部署末尾调用', () => {
+    expect(deploy).toContain('check_hami_support()');
+    const call = deploy.lastIndexOf('check_hami_support');
+    const def = deploy.indexOf('check_hami_support()');
+    expect(call).toBeGreaterThan(def);
+  });
+
+  it('自检走集群维度端点（/api/k8s/clusters 再取 id 查 usage），不依赖宿主机 kubectl', () => {
+    // 曾经写成 /api/k8s/usage —— 那个路径不存在（404），自检永远静默跳过
+    expect(deploy).toContain('/api/k8s/clusters');
+    expect(deploy).toContain('/api/k8s/clusters/$cid/usage');
+    // 注释里允许提到旧路径（说明为什么不用它），但不能真的去请求
+    expect(deploy).not.toMatch(/http_get "[^"]*\/api\/k8s\/usage"/);
+    expect(deploy).not.toMatch(/kubectl\s+get\s+nodes?-o\s+json/);
+  });
+
+  it('没有配置 K8s 集群时跳过（纯 Docker 部署不该看到 HAMi 提示）', () => {
+    expect(deploy).toMatch(/\[ -n "\$cid" \] \|\| return 0/);
+  });
+
+  it('任何失败都静默跳过（自检不能变成新的失败点）', () => {
+    // 取 token 失败 / 接口 403 / 响应没有 available 字段 → 直接 return 0
+    expect(deploy).toMatch(/\[ -n "\$tok" \] \|\| return 0/);
+    expect(deploy).toContain('2>/dev/null || true');
+    expect(deploy).toMatch(/grep -q '"available"' \<\<\< "\$usage"/);
+  });
+
+  it('未检测到时给中文提示与下一步，而不是只说「不可用」', () => {
+    expect(deploy).toContain('HAMi：未检测到');
+    expect(deploy).toContain('vGPU 分配列与算力实测显示「—」');
+    expect(deploy).toContain('deploy/k8s/cluster/README.md');
+  });
+
+  it('调用点在 ACCESS_TOKEN 解析之后（否则永远拿不到 token）', () => {
+    const tokenAssign = deploy.indexOf('ACCESS_TOKEN="$(cat "$DATA_DIR/.auth_token"');
+    const call = deploy.lastIndexOf('check_hami_support');
+    expect(tokenAssign).toBeGreaterThan(-1);
+    expect(call).toBeGreaterThan(tokenAssign);
+  });
+});
+
 describe('make-packages.sh —— 构建前必须检查 Docker 磁盘', () => {
   const pkg = read('deploy/scripts/make-packages.sh');
 
