@@ -205,7 +205,7 @@ docker exec openlog-pg pg_isready -U openlog -d openlog
 
 ```bash
 # 方式 A：服务器能访问 GitHub
-git clone -b node https://github.com/XiaoBinGan/Openlog.git /workspace/Openlog-new
+git clone -b node https://github.com/openlog-ops/OpenLog.git /workspace/Openlog-new
 
 # 方式 B：服务器离线 —— 在开发机执行 npm run deploy，会自动 bundle 上传并 reset
 ```
