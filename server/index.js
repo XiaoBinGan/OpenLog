@@ -55,6 +55,7 @@ import { mapLimit } from './concurrency.js';
 import createSettingsRouter, { SENSITIVE_KEYS } from './routes/settings.js';
 import createDockerRouter from './routes/docker.js';
 import createK8sRouter from './routes/k8s.js';
+import createCloudRouter from './routes/cloud.js';
 // Agent 的 K8s 工具要同步建 client（不能用 await import）
 import * as k8sClientForAgent from './k8s/client.js';
 import * as k8sKubeconfigForAgent from './k8s/kubeconfig.js';
@@ -980,6 +981,8 @@ const defaultSettings = {
   // 额外加速卡资源键：内置白名单已含 17 家（NVIDIA / AMD / 昇腾 / 沐曦 / 天数 /
   // 摩尔线程 / 寒武纪 / 海光 / 燧原 / 昆仑芯 / 壁仞 / Graphcore），这里是给新卡留的口子。
   acceleratorExtraResourceKeys: [],
+  // 云服务账号（阿里云 PAI 只读）。AK/SK 走 schema 的 sensitive 打码。
+  cloudAccounts: [],
   // 按设备覆盖阈值：`{ "local": { "memoryPercent": 95 }, "remote:<serverId>": { "diskPercent": 85 } }`。
   // 空对象 = 所有设备都用上面两个全局值。键的口径与前端 utils/monitorSnapshot.ts 的
   // monitorDeviceKey() 一致，服务端在 capacity-alerts.js 里按同一个键查。
@@ -2975,6 +2978,9 @@ app.use(createDockerRouter({
 // 注入两项：ensureSettings 读 settings.k8sClusters，saveSettings 落库/落文件。
 // ============================================================
 app.use(createK8sRouter({ ensureSettings, saveSettings }));
+
+// 云服务（阿里云 PAI）：只读观测。写账号受 OPENLOG_CLOUD_WRITE 控制（默认关）。
+app.use(createCloudRouter({ ensureSettings, saveSettings }));
 
 // ============================================================
 // Kubernetes 增量能力路由 —— usage（HAMi 使用率实际值）/ alerts（Warning 聚合）

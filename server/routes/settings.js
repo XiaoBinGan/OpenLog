@@ -135,6 +135,29 @@ export const SETTINGS_SCHEMA = {
   logPersistenceMaxAge: { type: 'number', integer: true, label: '持久化保留天数', min: 0, max: 3650 },
 
   /* ── Docker ───────────────────────────────────────────── */
+  /**
+   * 云服务账号（目前只有阿里云 PAI）。
+   *
+   * AccessKeyId / AccessKeySecret 都标 sensitive：GET 返回打码值，回写打码值被忽略。
+   * 这是项目里唯一存「云厂商长期凭证」的地方，所以刻意只放只读账号 ——
+   * 写能力（停止实例）不在这个 schema 里，将来要加也应该是独立键 + 独立开关。
+   */
+  cloudAccounts: {
+    type: 'objectArray',
+    label: '云服务账号列表',
+    item: {
+      requireId: true,
+      fields: {
+        provider: { type: 'string', label: 'provider', maxLength: 32, allowEmpty: true },
+        name: { type: 'string', label: 'name', maxLength: 200, allowEmpty: true },
+        regionId: { type: 'string', label: 'regionId', maxLength: 64 },
+        accessKeyId: { type: 'string', label: 'AccessKeyId', maxLength: 256, sensitive: true },
+        accessKeySecret: { type: 'string', label: 'AccessKeySecret', maxLength: 256, sensitive: true },
+        enabled: { type: 'boolean', label: 'enabled' },
+      },
+    },
+  },
+
   dockerSources: {
     type: 'objectArray',
     label: 'Docker 数据源列表',

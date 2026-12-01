@@ -28,6 +28,7 @@ const Settings = lazy(() => import('./pages/Settings'));
 const Remote = lazy(() => import('./pages/Remote'));
 const Skills = lazy(() => import('./pages/Skills'));
 const GPU = lazy(() => import('./pages/GPU'));
+const Cloud = lazy(() => import('./pages/Cloud'));
 
 /** 页面切换时的占位（放在 Layout 的 Outlet 里，外壳不闪） */
 
@@ -46,6 +47,7 @@ function App() {
                   <Route path="remote" element={<Remote />} />
                   <Route path="docker" element={<Docker />} />
                   <Route path="k8s" element={<K8s />} />
+                  <Route path="cloud" element={<Cloud />} />
                   <Route path="infra" element={<InfraPanel />} />
                   <Route path="analytics" element={<Analytics />} />
                   <Route path="analysis-history" element={<AnalysisHistory />} />
