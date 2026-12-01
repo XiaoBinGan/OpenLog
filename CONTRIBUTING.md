@@ -6,7 +6,7 @@ conventions the codebase actually enforces.
 ## Development setup
 
 ```bash
-git clone https://github.com/XiaoBinGan/OpenLog.git
+git clone https://github.com/openlog-ops/OpenLog.git
 cd OpenLog
 npm install
 npm run dev            # backend + vite dev server
