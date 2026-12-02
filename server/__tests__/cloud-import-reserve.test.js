@@ -185,3 +185,52 @@ CPU核数 (用量/总量)  60 / 96
     expect(pre.body.ok).toBe(true);
   });
 });
+
+describe('通用计算配额（内存是三段：用量/系统/总量）', () => {
+  /** 243 控制台「通用计算资源」标签页的真实内容 */
+  const GENERAL_TEXT = `通用计算-Inference-L20
+quota-test-l20
+GPU卡数 (用量/总量)  4 / 8
+CPU核数 (用量/总量)  48 / 128
+内存 (GiB) (用量/系统/总量)  460 / 44 / 1024
+通用计算-CPU-Data-Processing
+quota-test-cpu
+GPU卡数 (用量/总量)  0 / 0
+CPU核数 (用量/总量)  24 / 48
+内存 (GiB) (用量/系统/总量)  48 / 13 / 96`;
+
+  it('三段内存取「用量」与「总量」，不能把系统占用当总量', async () => {
+    const r = await post('/api/cloud/aliyun/import', { text: GENERAL_TEXT });
+    expect(r.status).toBe(200);
+    const state = await fetch(`${base}/api/cloud/aliyun/state`).then((x) => x.json());
+    const l20 = state.quotas.find((q) => q.quotaId === 'quota-test-l20');
+    expect(l20.memUsedGiB).toBe(460);
+    expect(l20.memTotalGiB).toBe(1024);   // 不是 44（系统占用）
+    const cpu = state.quotas.find((q) => q.quotaId === 'quota-test-cpu');
+    expect(cpu.memTotalGiB).toBe(96);
+  });
+
+  it('GPU 总量为 0 的配额（纯 CPU）也能解析，且不误导预检', async () => {
+    await post('/api/cloud/aliyun/import', { text: GENERAL_TEXT });
+    const r = await post('/api/cloud/aliyun/reserve', { needCards: 4 });
+    expect(r.body.precision).toBe('quota-only');
+    expect(r.body.totalFreeCards).toBe(4);   // 只有 L20 的 8-4=4
+    expect(r.body.ok).toBe(true);
+  });
+
+  it('灵骏（两段内存）与通用计算（三段内存）混在一起也能各自解析对', async () => {
+    const mixed = `灵骏智算-ai_pai_quota
+quota-default
+GPU卡数 (用量/总量)  76 / 96
+CPU核数 (用量/总量)  692 / 1104
+内存 (GiB) (用量/总量)  6080 / 10800
+${GENERAL_TEXT}`;
+    await post('/api/cloud/aliyun/import', { text: mixed });
+    const state = await fetch(`${base}/api/cloud/aliyun/state`).then((x) => x.json());
+    expect(state.quotas).toHaveLength(3);
+    const lingjun = state.quotas.find((q) => q.quotaId === 'quota-default');
+    const l20 = state.quotas.find((q) => q.quotaId === 'quota-test-l20');
+    expect(lingjun.memTotalGiB).toBe(10800);
+    expect(l20.memTotalGiB).toBe(1024);
+  });
+});

@@ -279,12 +279,22 @@ export function parseQuotaCards(text) {
     return { quotaId: m[1], quotaName: nameLine, body: raw.slice(start, end) };
   });
 
+  /**
+   * 从一段文字里取出「用量 / [系统] / 总量」。
+   *
+   * 两种真实格式：
+   *   灵骏：  `内存 (GiB) (用量/总量)  6080 / 10800`        ← 两段
+   *   通用计算：`内存 (GiB) (用量/系统/总量)  460 / 44 / 1024`  ← 三段
+   * 三段时**总量是最后一个**，不能取第二个（那会把「系统占用 44」当成总量）。
+   */
   const pick = (body, label) => {
-    // 容忍「76 / 96」「76/96」「76  /  96」
-    const re = new RegExp(`${label}[^0-9]{0,24}(\\d+)\\s*\\/\\s*(\\d+)`);
+    const re = new RegExp(`${label}[^0-9]{0,32}(\\d+(?:\\s*\\/\\s*\\d+){1,2})`);
     const m = body.match(re);
     if (!m) return null;
-    return { used: Number(m[1]), total: Number(m[2]) };
+    const nums = m[1].split('/').map((x) => Number(x.trim())).filter((n) => Number.isFinite(n));
+    if (nums.length < 2) return null;
+    // 两段：[用量, 总量]；三段：[用量, 系统, 总量]
+    return { used: nums[0], total: nums[nums.length - 1] };
   };
 
   const out = [];
