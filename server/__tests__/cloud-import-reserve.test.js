@@ -134,3 +134,54 @@ describe('浪费接口的诚实性', () => {
     expect(r.occupiedCards).toBe(18);   // 0 + 16 + 2
   });
 });
+
+describe('配额卡片（下拉选择器视图）', () => {
+  /** 243 控制台截图里的真实内容 */
+  const QUOTA_TEXT = `灵骏智算-ai_pai_quota
+quota-default
+GPU卡数 (用量/总量)  76 / 96
+CPU核数 (用量/总量)  692 / 1104
+内存 (GiB) (用量/总量)  6080 / 10800
+灵骏智算-Experiment
+quota-test-b
+GPU卡数 (用量/总量)  5 / 8
+CPU核数 (用量/总量)  60 / 96
+内存 (GiB) (用量/总量)  1000 / 1600`;
+
+  it('解析出两个配额的 GPU/CPU/内存水位', async () => {
+    const r = await post('/api/cloud/aliyun/import', { text: QUOTA_TEXT });
+    expect(r.status).toBe(200);
+    expect(r.body.quotas).toBe(2);
+    expect(r.body.quotaSummary).toEqual([
+      { name: '灵骏智算-ai_pai_quota', freeCards: 20, used: 76, total: 96 },
+      { name: '灵骏智算-Experiment', freeCards: 3, used: 5, total: 8 },
+    ]);
+  });
+
+  it('只导入配额卡片时，预检返回 quota-only 精度（诚实说明答不了哪台节点）', async () => {
+    await post('/api/cloud/aliyun/import', { text: QUOTA_TEXT });
+    const r = await post('/api/cloud/aliyun/reserve', { needCards: 8 });
+    expect(r.status).toBe(200);
+    expect(r.body.precision).toBe('quota-only');
+    expect(r.body.ok).toBe(true);          // 总余量 23 张 ≥ 8
+    expect(r.body.totalFreeCards).toBe(23);
+    expect(r.body.note).toContain('答不了');
+  });
+
+  it('配额卡片时需求超过总余量也能判负', async () => {
+    await post('/api/cloud/aliyun/import', { text: QUOTA_TEXT });
+    const r = await post('/api/cloud/aliyun/reserve', { needCards: 30 });
+    expect(r.body.ok).toBe(false);
+    expect(r.body.shortfall).toContain('差 7 张');
+  });
+
+  it('配额卡片 + 节点表格一起导入时，走精确模式而不是 quota-only', async () => {
+    const r = await post('/api/cloud/aliyun/import', { text: `${QUOTA_TEXT}\n${SAMPLE_TEXT}` });
+    expect(r.status).toBe(200);
+    expect(r.body.quotas).toBe(2);
+    expect(r.body.nodes).toBe(3);
+    const pre = await post('/api/cloud/aliyun/reserve', { needCards: 4 });
+    expect(pre.body.precision).toBeUndefined();   // 精确模式
+    expect(pre.body.ok).toBe(true);
+  });
+});

@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { listInstances, getIdleInstanceCuller } from '../pai/client.js';
 import { summarizeProtection } from '../pai/audit.js';
-import { parseConsoleText, toSolverInput } from '../pai/parse-console.js';
+import { parseConsoleText, parseQuotaCards, toSolverInput } from '../pai/parse-console.js';
 import { solveQueue, summarizeWaste } from '../pai/solver.js';
 
 // 只读约束：本路由只用 listInstances / getIdleInstanceCuller 两个封装，
@@ -196,10 +196,12 @@ export default function createCloudRouter({ ensureSettings, saveSettings }) {
         code: 'EMPTY_TEXT',
       });
     }
+    // 一次导入同时解两种结构：配额卡片（配额级）和表格（节点/实例级）
     const parsed = parseConsoleText(text);
-    if (parsed.nodes.length === 0 && parsed.instances.length === 0) {
+    const quotas = parseQuotaCards(text);
+    if (parsed.nodes.length === 0 && parsed.instances.length === 0 && quotas.length === 0) {
       return res.status(422).json({
-        error: '没有解析出任何节点或实例行',
+        error: '没有解析出任何配额、节点或实例',
         code: 'PARSE_FAILED',
         detail: parsed.warnings.join('；'),
         skippedLines: parsed.skippedLines,
@@ -207,6 +209,7 @@ export default function createCloudRouter({ ensureSettings, saveSettings }) {
     }
     const state = {
       at: new Date().toISOString(),
+      quotas,
       nodes: parsed.nodes,
       instances: parsed.instances,
       warnings: parsed.warnings,
@@ -216,10 +219,17 @@ export default function createCloudRouter({ ensureSettings, saveSettings }) {
     res.json({
       success: true,
       persisted,
+      quotas: quotas.length,
       nodes: parsed.nodes.length,
       instances: parsed.instances.length,
       skippedLines: parsed.skippedLines,
       warnings: parsed.warnings,
+      quotaSummary: quotas.map((q) => ({
+        name: q.quotaName,
+        freeCards: Math.max(0, q.gpuTotal - q.gpuUsed),
+        used: q.gpuUsed,
+        total: q.gpuTotal,
+      })),
       summary: state.nodes.map((n) => ({
         node: n.node,
         gpuType: n.gpuType,
@@ -255,6 +265,23 @@ export default function createCloudRouter({ ensureSettings, saveSettings }) {
       needMemGiB: Number(req.body?.needMemGiB) || 0,
     };
     const input = buildSolverInput(state);
+
+    // 只有配额卡片（没有节点明细）时：能回答「总余量够不够」，但答不了「哪台节点」
+    if (input.nodes.length === 0 && Array.isArray(state.quotas) && state.quotas.length > 0) {
+      const totalFree = state.quotas.reduce((s, q) => s + Math.max(0, (q.gpuTotal || 0) - (q.gpuUsed || 0)), 0);
+      const ok = totalFree >= task.needCards;
+      return res.json({
+        ok,
+        precision: 'quota-only',
+        task,
+        dataAge: state.at,
+        note: '只导入了配额卡片（配额级聚合）。能判断「总余量够不够」，但答不了「哪台节点能满足」——'
+          + '要精确到节点，请再复制一次「资源观测 → 节点」表格。',
+        totalFreeCards: totalFree,
+        ...(ok ? {} : { shortfall: `总余量只有 ${totalFree} 张，差 ${task.needCards - totalFree} 张` }),
+      });
+    }
+
     const [verdict] = solveQueue({ queue: [task], nodes: input.nodes, releasable: input.releasable });
 
     // 队列位置：用同样形状算一遍现有排队任务，看这个新任务会排第几

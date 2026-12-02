@@ -244,3 +244,65 @@ export function toSolverInput({ nodes = [], instances = [], idleByInstance = {} 
       })),
   };
 }
+
+/**
+ * 解析「资源配额」卡片（下拉选择器里的视图）。
+ *
+ * 真实样本（243 控制台截图）：
+ *   灵骏智算-ai_pai_quota
+ *   quota-default
+ *   GPU卡数 (用量/总量)  76 / 96
+ *   CPU核数 (用量/总量)  692 / 1104
+ *   内存 (GiB) (用量/总量)  6080 / 10800
+ *
+ * 为什么单独一套规则：这里没有节点名/实例 ID，是「配额级聚合」，
+ * 和表格行（节点级/实例级）结构完全不同。硬塞进同一个正则只会两边都不可靠。
+ *
+ * @param {string} text
+ * @returns {Array<{quotaName:string, quotaId:string, gpuUsed:number, gpuTotal:number,
+ *   cpuUsed:number|null, cpuTotal:number|null, memUsedGiB:number|null, memTotalGiB:number|null}>}
+ */
+export function parseQuotaCards(text) {
+  const raw = String(text || '');
+  if (!raw.trim()) return [];
+
+  // 以 quotaId 出现的位置切块：一个配额一块
+  const idMatches = [...raw.matchAll(/\b(quota[a-z0-9]{4,})\b/gi)];
+  if (idMatches.length === 0) return [];
+
+  const blocks = idMatches.map((m, i) => {
+    const start = m.index ?? 0;
+    const end = i + 1 < idMatches.length ? (idMatches[i + 1].index ?? raw.length) : raw.length;
+    // 配额名在同一块里 quotaId 之前的那一行
+    const before = raw.slice(Math.max(0, start - 120), start);
+    const nameLine = before.split('\n').map((l) => l.trim()).filter(Boolean).pop() || '';
+    return { quotaId: m[1], quotaName: nameLine, body: raw.slice(start, end) };
+  });
+
+  const pick = (body, label) => {
+    // 容忍「76 / 96」「76/96」「76  /  96」
+    const re = new RegExp(`${label}[^0-9]{0,24}(\\d+)\\s*\\/\\s*(\\d+)`);
+    const m = body.match(re);
+    if (!m) return null;
+    return { used: Number(m[1]), total: Number(m[2]) };
+  };
+
+  const out = [];
+  for (const b of blocks) {
+    const gpu = pick(b.body, 'GPU卡数') || pick(b.body, 'GPU');
+    if (!gpu) continue;   // 没有 GPU 数字的不是配额卡片，跳过
+    const cpu = pick(b.body, 'CPU核数') || pick(b.body, 'CPU');
+    const mem = pick(b.body, '内存');
+    out.push({
+      quotaName: b.quotaName.replace(/^[✓✔\s]+/, '').replace(/当前$/, '').trim(),
+      quotaId: b.quotaId,
+      gpuUsed: gpu.used,
+      gpuTotal: gpu.total,
+      cpuUsed: cpu ? cpu.used : null,
+      cpuTotal: cpu ? cpu.total : null,
+      memUsedGiB: mem ? mem.used : null,
+      memTotalGiB: mem ? mem.total : null,
+    });
+  }
+  return out;
+}
