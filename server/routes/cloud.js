@@ -12,8 +12,12 @@
  *   3. 所有出站调用都是**只读**（List* / Describe* / Get*），没有任何 Stop/Delete
  */
 import express from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
 import { listInstances, getIdleInstanceCuller } from '../pai/client.js';
 import { summarizeProtection } from '../pai/audit.js';
+import { parseConsoleText, toSolverInput } from '../pai/parse-console.js';
+import { solveQueue, summarizeWaste } from '../pai/solver.js';
 
 // 只读约束：本路由只用 listInstances / getIdleInstanceCuller 两个封装，
 // 它们内部固定 Action=ListInstances / GetIdleInstanceCuller —— 没有 Stop/Delete 的入口。
@@ -140,6 +144,148 @@ export default function createCloudRouter({ ensureSettings, saveSettings }) {
       gpu: null,
       cpu: null,
       memory: null,
+    });
+  });
+
+  // ══════════════════════════════════════════════════════════════
+  // 手动导入 + 资源预检（P2）
+  //
+  // 为什么需要这一块：PAI 的配额/节点/实例数据走的是控制台内部服务
+  // （pai-resource-service，需要会话 token），公开 OpenAPI 里没有。
+  // 所以在拿到有权限的 AK 之前，「粘贴控制台文本」是唯一能拿到真实数据、
+  // 又不依赖任何写权限的路径。
+  //
+  // 导入后就能回答 CI 最关心的那个问题：**现在提这个训练任务，会不会堵在队列里？**
+  // ══════════════════════════════════════════════════════════════
+
+  const dataDir = process.env.OPENLOG_DATA_DIR || path.join(process.cwd(), 'data');
+  const stateFile = path.join(dataDir, 'pai-last-import.json');
+
+  function readImportState() {
+    try {
+      const raw = fs.readFileSync(stateFile, 'utf8');
+      const parsed = JSON.parse(raw);
+      return parsed && Array.isArray(parsed.nodes) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function writeImportState(state) {
+    try {
+      fs.mkdirSync(dataDir, { recursive: true });
+      fs.writeFileSync(stateFile, JSON.stringify(state), 'utf8');
+      return true;
+    } catch (err) {
+      console.warn(`[Cloud] 导入状态落盘失败（仅内存生效）：${err?.message || err}`);
+      return false;
+    }
+  }
+
+  /** 从导入数据里挑出「可释放候选」——只按卡数>0 筛，不臆断闲置 */
+  function buildSolverInput(state) {
+    return toSolverInput({ nodes: state.nodes || [], instances: state.instances || [] });
+  }
+
+  // ── 导入控制台文本 ──
+  router.post('/api/cloud/aliyun/import', (req, res) => {
+    const text = String(req.body?.text || '');
+    if (text.trim() === '') {
+      return res.status(400).json({
+        error: '请把 PAI 控制台的节点/实例表格复制进 text 字段',
+        code: 'EMPTY_TEXT',
+      });
+    }
+    const parsed = parseConsoleText(text);
+    if (parsed.nodes.length === 0 && parsed.instances.length === 0) {
+      return res.status(422).json({
+        error: '没有解析出任何节点或实例行',
+        code: 'PARSE_FAILED',
+        detail: parsed.warnings.join('；'),
+        skippedLines: parsed.skippedLines,
+      });
+    }
+    const state = {
+      at: new Date().toISOString(),
+      nodes: parsed.nodes,
+      instances: parsed.instances,
+      warnings: parsed.warnings,
+      skippedLines: parsed.skippedLines,
+    };
+    const persisted = writeImportState(state);
+    res.json({
+      success: true,
+      persisted,
+      nodes: parsed.nodes.length,
+      instances: parsed.instances.length,
+      skippedLines: parsed.skippedLines,
+      warnings: parsed.warnings,
+      summary: state.nodes.map((n) => ({
+        node: n.node,
+        gpuType: n.gpuType,
+        freeCards: Math.max(0, (n.gpuAvailable ?? n.gpuTotal ?? 0) - (n.gpuUsed ?? 0)),
+      })),
+    });
+  });
+
+  // ── 读最近一次导入（页面刷新后不丢）──
+  router.get('/api/cloud/aliyun/state', (req, res) => {
+    const state = readImportState();
+    if (!state) return res.json({ available: false, reason: '还没有导入过控制台数据' });
+    res.json({ available: true, ...state });
+  });
+
+  // ── 资源预检：CI 提交前问一句「现在能提吗」──
+  router.post('/api/cloud/aliyun/reserve', (req, res) => {
+    const state = readImportState();
+    if (!state) {
+      return res.status(409).json({
+        error: '还没有集群数据。请先在「云服务」页导入 PAI 控制台的节点/实例表格',
+        code: 'NO_CLUSTER_STATE',
+      });
+    }
+    const needCards = Number(req.body?.needCards);
+    if (!Number.isFinite(needCards) || needCards <= 0) {
+      return res.status(400).json({ error: 'needCards 必须是正数', code: 'INVALID_REQUEST' });
+    }
+    const task = {
+      taskId: String(req.body?.taskId || 'preflight'),
+      needCards,
+      needCpu: Number(req.body?.needCpu) || 0,
+      needMemGiB: Number(req.body?.needMemGiB) || 0,
+    };
+    const input = buildSolverInput(state);
+    const [verdict] = solveQueue({ queue: [task], nodes: input.nodes, releasable: input.releasable });
+
+    // 队列位置：用同样形状算一遍现有排队任务，看这个新任务会排第几
+    const waiting = Array.isArray(req.body?.waiting) ? req.body.waiting : [];
+    const queuePosition = verdict?.canRun ? 0 : waiting.length + 1;
+
+    res.json({
+      ok: Boolean(verdict?.canRun),
+      task,
+      dataAge: state.at,
+      ...(verdict?.canRun
+        ? { node: verdict.node, release: verdict.release, releasedCards: verdict.releasedCards, reasons: verdict.reasons }
+        : { queuePosition, shortfall: verdict?.shortfall, reasons: verdict?.reasons }),
+    });
+  });
+
+  // ── 浪费估算：闲置卡数 × 单价 ──
+  router.get('/api/cloud/aliyun/waste', (req, res) => {
+    const state = readImportState();
+    if (!state) return res.status(409).json({ error: '还没有集群数据', code: 'NO_CLUSTER_STATE' });
+    const price = Number(req.query.pricePerCardHour) || 0;
+    // 没有利用率数据时，只能按「实例占用」粗算（不能凭空断定闲置）
+    const occupied = (state.instances || [])
+      .filter((i) => Number(i.cards) > 0)
+      .map((i) => ({ instanceId: i.instanceId, cards: Number(i.cards), idleMinutes: 0 }));
+    res.json({
+      note: price > 0
+        ? '未接入利用率数据，idleMinutes 全为 0 —— 这里的金额只反映「已分配卡数」，不是浪费额'
+        : '未接入利用率数据；请先通过 AK 接入云监控描述指标',
+      occupiedCards: occupied.reduce((s, i) => s + i.cards, 0),
+      waste: summarizeWaste(occupied, { pricePerCardHour: price }),
     });
   });
 
