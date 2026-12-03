@@ -86,7 +86,17 @@ function ModelSection({
   const patch = (p: Partial<SettingsType>) => { onPatch(p); onDirty(); };
 
   const currentProvider = providers.find(p => p.id === provider) || providers[providers.length - 1];
-  const isLocal = ['ollama', 'lmstudio', 'vllm', 'sglang', 'custom'].includes(provider);
+  /**
+   * 「本地引擎」= 不需要 API Key 的那几个（自建推理服务）。
+   *
+   * ⚠️ `custom`（自定义 API / 中转站）**不能算本地**：它恰恰需要 Key。
+   * 之前把它算进来，导致 API Key 输入框整块被 `{!isLocal && ...}` 隐藏 ——
+   * 用户选「自定义 API」后只能填 Base URL，填不了 Key，看起来就是「无法配置中转站」。
+   * 而那块输入框里的 placeholder 和提示语早就为 custom 写了分支，说明本意就是要显示的。
+   */
+  const isLocal = ['ollama', 'lmstudio', 'vllm', 'sglang'].includes(provider);
+  /** 自定义中转站：需要 Key，但模型名要手填（没有预设列表） */
+  const isCustomApi = provider === 'custom';
 
   const fetchOllamaModels = useCallback(() => {
     setLoadingModels(true);
@@ -143,8 +153,8 @@ function ModelSection({
             </div>
           </div>
 
-          {/* API Key - hidden for local */}
-          {!isLocal && (
+          {/* API Key —— 本地引擎（ollama/lmstudio/vllm/sglang）不需要，自定义中转站需要 */}
+          {(!isLocal || isCustomApi) && (
             <div>
               <label className="block text-sm text-dark-400 mb-2">API Key</label>
               <div className="relative">
@@ -170,9 +180,12 @@ function ModelSection({
             </div>
           )}
 
-          {/* Base URL - always editable */}
+          {/* Base URL —— 所有提供商都可编辑；选「自定义 API」时这里填中转站地址 */}
           <div>
-            <label className="block text-sm text-dark-400 mb-2">API Base URL</label>
+            <label className="block text-sm text-dark-400 mb-2">
+              API Base URL
+              {isCustomApi && <span className="ml-2 text-xs text-accent-400">填中转站地址，需带 /v1 之类的路径</span>}
+            </label>
             <input aria-label="API Base URL"
               type="text"
               value={baseUrl}
