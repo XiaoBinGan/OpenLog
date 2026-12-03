@@ -49,6 +49,25 @@ interface ClusterState {
   warnings?: string[];
   reason?: string;
 }
+interface LiveNode {
+  nodeId: string; allocatedCards: number;
+  sampledCards: number; zeroUtilCards: number;
+  avgUtilization: number | null;
+}
+interface LiveSnapshot {
+  ok: boolean;
+  source?: string;
+  credential?: { accessKeyIdMasked: string; isSts: boolean };
+  allocatedCards: number | null;
+  totalCards: number | null;
+  utilizationPercent: number | null;
+  window?: { startTime: string; endTime: string; period: number };
+  summary?: { nodeCount: number; allocatedCardsSum: number; sampledCards: number; zeroUtilCards: number; zeroUtilRatio: number | null };
+  waste?: { zeroUtilCards: number; effectiveIdleCards: number | null };
+  nodes?: LiveNode[];
+  cached?: boolean;
+  error?: string;
+}
 interface ReserveResult {
   ok: boolean;
   node?: string;
@@ -83,6 +102,8 @@ export default function CloudPage() {
   const [need, setNeed] = useState({ cards: 8, cpu: 80, mem: 800 });
   const [result, setResult] = useState<ReserveResult | null>(null);
   const [checking, setChecking] = useState(false);
+  const [live, setLive] = useState<LiveSnapshot | null>(null);
+  const [liveLoading, setLiveLoading] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -99,6 +120,28 @@ export default function CloudPage() {
   }, []);
 
   useEffect(() => { void load(); }, [load]);
+
+  /**
+   * 实时采集：配额利用率、每节点利用率、每卡 0% 情况。
+   * 与 state 并行拉 —— state 给「分配量」，live 给「有没有在算」，
+   * 两者缺一个都说明不了浪费。
+   */
+  const loadLive = useCallback(async (force = false) => {
+    setLiveLoading(true);
+    try {
+      const q = new URLSearchParams({ quotaId: 'quota-default', regionId: 'cn-wulanchabu', windowMinutes: '60' });
+      if (force) q.set('force', '1');
+      const data = await apiFetch<LiveSnapshot>(`/api/cloud/aliyun/live?${q}`);
+      setLive(data);
+    } catch {
+      // 没有凭证/采集失败都不算页面错误 —— 粘贴导入那条路仍然可用
+      setLive(null);
+    } finally {
+      setLiveLoading(false);
+    }
+  }, []);
+
+  useEffect(() => { void loadLive(); }, [loadLive]);
 
   // 包 useMemo：这三个派生数组进到下面的 useMemo 依赖里，
   // 每次都新建引用会让依赖永不相等（exhaustive-deps 警告的根因）。
@@ -173,8 +216,8 @@ export default function CloudPage() {
         </div>
       )}
 
-      {/* 没有数据时的引导 */}
-      {!loading && (!state || !state.available) && (
+      {/* 没有数据时的引导：live 有数据时不该说「什么都没有」 */}
+      {!loading && (!state || !state.available) && !live?.ok && (
         <section className="glass rounded-xl p-5">
           <div className="rounded-lg border border-dark-700/60 bg-dark-800/40 px-4 py-6 text-center">
             <Plug className="w-6 h-6 mx-auto text-dark-600 mb-2" />
@@ -218,6 +261,85 @@ export default function CloudPage() {
               );
             })}
           </div>
+        </section>
+      )}
+
+      {/* 实时利用率（云监控）*/}
+      {live?.ok && (
+        <section className="glass rounded-xl p-5">
+          <div className="flex items-center justify-between mb-3">
+            <div className="flex items-center gap-2">
+              <h2 className="text-sm font-semibold text-dark-200">实时利用率</h2>
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                云监控
+              </span>
+              {live.cached && <span className="text-[10px] text-dark-600">缓存</span>}
+              {live.credential && (
+                <span className="text-[10px] text-dark-600 font-mono">{live.credential.accessKeyIdMasked}</span>
+              )}
+            </div>
+            <button
+              onClick={() => void loadLive(true)}
+              disabled={liveLoading}
+              className="text-[11px] px-2 py-1 rounded border border-dark-700 text-dark-400 hover:text-dark-200 disabled:opacity-50"
+            >
+              {liveLoading ? '采集中…' : '强制刷新'}
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="rounded-lg border border-dark-700/60 bg-dark-800/40 px-3 py-2.5">
+              <p className="text-[11px] text-dark-500">配额利用率</p>
+              <p className={`text-lg font-mono mt-0.5 ${
+                (live.utilizationPercent ?? 0) < 60 ? 'text-amber-300' : 'text-emerald-300'
+              }`}>{live.utilizationPercent?.toFixed(1) ?? '—'}%</p>
+            </div>
+            <div className="rounded-lg border border-dark-700/60 bg-dark-800/40 px-3 py-2.5">
+              <p className="text-[11px] text-dark-500">已分配 / 总量</p>
+              <p className="text-lg font-mono text-dark-100 mt-0.5">
+                {live.allocatedCards ?? '—'}
+                <span className="text-dark-500 text-sm"> / {live.totalCards ?? '—'}</span>
+              </p>
+            </div>
+            <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2.5">
+              <p className="text-[11px] text-red-300/80">一次都没算的卡</p>
+              <p className="text-lg font-mono text-red-300 mt-0.5">
+                {live.waste?.zeroUtilCards ?? '—'}
+                <span className="text-xs text-red-300/60 ml-1">
+                  /{live.summary?.sampledCards ?? '—'}
+                </span>
+              </p>
+            </div>
+            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2.5">
+              <p className="text-[11px] text-amber-300/80">等效空转卡</p>
+              <p className="text-lg font-mono text-amber-300 mt-0.5">{live.waste?.effectiveIdleCards ?? '—'}</p>
+            </div>
+          </div>
+
+          {live.nodes && live.nodes.length > 0 && (
+            <div className="mt-3 space-y-1.5">
+              {live.nodes.map((n) => {
+                const util = n.avgUtilization ?? 0;
+                return (
+                  <div key={n.nodeId} className="flex items-center gap-3 text-[11px]">
+                    <span className="font-mono text-dark-400 w-40 truncate" title={n.nodeId}>
+                      {n.nodeId.replace(/^lingj[a-z0-9]+-/, '…-')}
+                    </span>
+                    <div className="flex-1 h-1.5 rounded-full bg-dark-700 overflow-hidden">
+                      <div
+                        className={`h-full ${util < 40 ? 'bg-red-500' : util < 70 ? 'bg-amber-500' : 'bg-emerald-500'}`}
+                        style={{ width: `${Math.min(100, util)}%` }}
+                      />
+                    </div>
+                    <span className="w-14 text-right font-mono text-dark-400">{util.toFixed(1)}%</span>
+                    <span className={`w-16 text-right font-mono ${n.zeroUtilCards > 0 ? 'text-red-300' : 'text-dark-600'}`}>
+                      {n.zeroUtilCards} × 0%
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </section>
       )}
 

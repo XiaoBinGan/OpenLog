@@ -20,6 +20,7 @@ import { parseConsoleText, parseQuotaCards, toSolverInput } from '../pai/parse-c
 import { solveQueue, summarizeWaste } from '../pai/solver.js';
 import { isDemoMode, DEMO_DISABLED, demoJson } from '../demo/mode.js';
 import { demoPaiState } from '../demo/fixtures-pai.js';
+import { getLiveSnapshot, credentialsFromEnv, describeCredentials } from '../pai/live.js';
 
 // 只读约束：本路由只用 listInstances / getIdleInstanceCuller 两个封装，
 // 它们内部固定 Action=ListInstances / GetIdleInstanceCuller —— 没有 Stop/Delete 的入口。
@@ -191,6 +192,57 @@ export default function createCloudRouter({ ensureSettings, saveSettings }) {
   function buildSolverInput(state) {
     return toSolverInput({ nodes: state.nodes || [], instances: state.instances || [] });
   }
+
+  // ══════════════════════════════════════════════════════════════
+  // 实时采集（云监控 acs_pai_quota）
+  //
+  // 与 /state 的分工：
+  //   /state  → 控制台表格的投影（分配量），刷新一次拿一屏
+  //   /live   → 云监控时序（利用率），能算出「多少张卡一次都没算」
+  // 两者互为补充：只有分配量看不出浪费，只有利用率不知道基数。
+  // ══════════════════════════════════════════════════════════════
+
+  /** 当前可用的实时采集配置（给页面判断「能不能开实时模式」） */
+  router.get('/api/cloud/aliyun/live/config', (req, res) => {
+    const cred = credentialsFromEnv();
+    res.json({
+      available: Boolean(cred),
+      credential: describeCredentials(cred),
+      hint: cred
+        ? null
+        : '设置环境变量 ALIBABA_CLOUD_ACCESS_KEY_ID / ALIBABA_CLOUD_ACCESS_KEY_SECRET，或在设置页配置云账号',
+    });
+  });
+
+  /** 实时快照 */
+  router.get('/api/cloud/aliyun/live', async (req, res) => {
+    if (isDemoMode()) return res.status(409).json(DEMO_DISABLED);
+
+    const quotaId = String(req.query.quotaId || '');
+    const regionId = String(req.query.regionId || 'cn-wulanchabu');
+    const windowMinutes = Math.min(1440, Math.max(5, Number(req.query.windowMinutes) || 60));
+    const force = req.query.force === '1';
+
+    // 允许显式指定账号（设置页里配的多账号场景）；不给则用环境变量
+    const accountId = String(req.query.account || '');
+    let credentials;
+    if (accountId) {
+      const acc = findAccount(accountId);
+      if (!acc) return res.status(404).json({ error: '云账号不存在', code: 'NOT_FOUND' });
+      credentials = {
+        accessKeyId: acc.accessKeyId,
+        accessKeySecret: acc.accessKeySecret,
+        securityToken: acc.securityToken,
+      };
+    }
+
+    const snap = await getLiveSnapshot({ quotaId, regionId, credentials, windowMinutes, force });
+    if (!snap.ok) {
+      const status = snap.code === 'NO_CREDENTIALS' ? 409 : 502;
+      return res.status(status).json({ error: snap.error, code: snap.code, detail: snap.errors });
+    }
+    res.json(snap);
+  });
 
   // ── 导入控制台文本 ──
   router.post('/api/cloud/aliyun/import', (req, res) => {

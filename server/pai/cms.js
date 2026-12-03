@@ -146,18 +146,20 @@ export async function collectQuotaSnapshot({
   const en = fmt(endTime);
   const dims = { quotaId };
 
-  const [req, util, nodeReq] = await Promise.all([
+  const [req, total, util, nodeReq] = await Promise.all([
     queryMetric({ credentials, regionId, metricName: 'QUOTA_GPU_ACCELERATOR_REQUEST', dimensions: dims, startTime: st, endTime: en, period }),
+    queryMetric({ credentials, regionId, metricName: 'QUOTA_GPU_ACCELERATOR_TOTAL', dimensions: dims, startTime: st, endTime: en, period }),
     queryMetric({ credentials, regionId, metricName: 'QUOTA_GPU_ACCELERATOR_DUTTY_UTIL', dimensions: dims, startTime: st, endTime: en, period }),
     queryMetric({ credentials, regionId, metricName: 'NODE_GPU_ACCELERATOR_REQUEST', dimensions: dims, startTime: st, endTime: en, period }),
   ]);
 
   const errors = [];
-  for (const [name, r] of [['配额调度量', req], ['配额利用率', util], ['节点调度量', nodeReq]]) {
+  for (const [name, r] of [['配额调度量', req], ['配额总量', total], ['配额利用率', util], ['节点调度量', nodeReq]]) {
     if (!r.ok) errors.push(`${name}: ${r.error}${r.code ? ` (${r.code})` : ''}`);
   }
 
   const allocLatest = latestByDim(req.points, 'quotaId');
+  const totalLatest = latestByDim(total.points, 'quotaId');
   const utilLatest = latestByDim(util.points, 'quotaId');
   const nodes = [...latestByDim(nodeReq.points, 'nodeId').entries()]
     .map(([nodeId, p]) => ({ nodeId, allocatedCards: p.value, at: p.iso }))
@@ -187,6 +189,7 @@ export async function collectQuotaSnapshot({
   const cards = cardResults.sort((a, b) => (a.nodeId + a.gpu).localeCompare(b.nodeId + b.gpu));
   const idleCards = cards.filter((c) => c.utilization <= 0);
   const allocated = allocLatest.size ? [...allocLatest.values()][0].value : null;
+  const totalCards = totalLatest.size ? [...totalLatest.values()][0].value : null;
   const utilization = utilLatest.size ? [...utilLatest.values()][0].value : null;
 
   return {
@@ -194,6 +197,7 @@ export async function collectQuotaSnapshot({
     regionId,
     window: { startTime: st, endTime: en, period },
     allocatedCards: allocated,
+    totalCards,
     utilizationPercent: utilization,
     nodes,
     cards,
