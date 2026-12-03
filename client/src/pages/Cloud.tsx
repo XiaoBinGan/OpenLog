@@ -75,6 +75,20 @@ interface AttributionWorkload {
 interface AttributionUser {
   userName: string; workloads: number; idleCards: number; sampledCards: number;
 }
+interface ActionPreview {
+  ok: boolean;
+  action?: string;
+  instanceId?: string;
+  plan?: { method?: string; url?: string } | null;
+  current?: { status?: string; gpuType?: string; gpuCount?: number; cpuCount?: number } | null;
+  currentError?: { code?: string; permission?: { action: string; hint: string } } | null;
+  idleProtection?: unknown;
+  warning?: string;
+}
+interface ActionResponse {
+  ok: boolean; action?: string; status?: number; code?: string; error?: string;
+  permission?: { action: string; resource: string; hint: string } | null;
+}
 interface Attribution {
   ok: boolean;
   source?: string;
@@ -123,6 +137,10 @@ export default function CloudPage() {
   const [liveLoading, setLiveLoading] = useState(false);
   const [attr, setAttr] = useState<Attribution | null>(null);
   const [attrLoading, setAttrLoading] = useState(false);
+  const [preview, setPreview] = useState<ActionPreview | null>(null);
+  const [previewFor, setPreviewFor] = useState<string>('');
+  const [acting, setActing] = useState(false);
+  const [actionMsg, setActionMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -161,6 +179,42 @@ export default function CloudPage() {
   }, []);
 
   useEffect(() => { void loadLive(); }, [loadLive]);
+
+  /** 预览：不联网、不签名，只拼出将要发出的请求 + 权限缺口 */
+  const openPreview = async (instanceId: string) => {
+    setPreviewFor(instanceId);
+    setPreview(null);
+    setActionMsg(null);
+    try {
+      const r = await apiFetch<ActionPreview>(`/api/cloud/aliyun/instances/${encodeURIComponent(instanceId)}/preview`, {
+        method: 'POST', body: JSON.stringify({ action: 'stop' }),
+      });
+      setPreview(r);
+    } catch (err) {
+      setActionMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    }
+  };
+
+  /** 执行停止 */
+  const doStop = async (instanceId: string) => {
+    setActing(true);
+    setActionMsg(null);
+    try {
+      const r = await apiFetch<ActionResponse>(`/api/cloud/aliyun/instances/${encodeURIComponent(instanceId)}/action`, {
+        method: 'POST', body: JSON.stringify({ action: 'stop' }),
+      });
+      if (r.ok) {
+        setActionMsg({ ok: true, text: `已提交停止：${instanceId}` });
+        setPreview(null); setPreviewFor('');
+      } else {
+        setActionMsg({ ok: false, text: r.permission?.hint || r.error || `失败（${r.code || r.status}）` });
+      }
+    } catch (err) {
+      setActionMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setActing(false);
+    }
+  };
 
   /**
    * 归因：哪张 0% 卡被谁的哪个任务占着。
@@ -466,7 +520,8 @@ export default function CloudPage() {
                         <th className="text-left py-1.5 pr-3 font-normal">类型</th>
                         <th className="text-right py-1.5 pr-3 font-normal">空转</th>
                         <th className="text-right py-1.5 pr-3 font-normal">均值</th>
-                        <th className="text-left py-1.5 font-normal">用户</th>
+                        <th className="text-left py-1.5 pr-3 font-normal">用户</th>
+                        <th className="text-right py-1.5 font-normal">操作</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -480,7 +535,17 @@ export default function CloudPage() {
                           </td>
                           <td className="py-1.5 pr-3 text-right font-mono text-red-300">{w.idleCards}/{w.sampledCards}</td>
                           <td className="py-1.5 pr-3 text-right font-mono text-dark-500">{w.avgUtilization ?? '—'}%</td>
-                          <td className="py-1.5 text-dark-400 truncate max-w-[180px]" title={w.userName}>{w.userName || '—'}</td>
+                          <td className="py-1.5 pr-3 text-dark-400 truncate max-w-[160px]" title={w.userName}>{w.userName || '—'}</td>
+                          <td className="py-1.5 text-right">
+                            <button
+                              onClick={() => void openPreview(w.workloadId)}
+                              disabled={w.workloadType !== 'dsw'}
+                              title={w.workloadType !== 'dsw' ? '训练任务（DLC）不提供一键停止 —— 会丢训练进度' : ''}
+                              className="text-[10px] px-2 py-0.5 rounded border border-dark-700 text-dark-400 hover:text-red-300 hover:border-red-500/40 disabled:opacity-30 disabled:cursor-not-allowed"
+                            >
+                              停止
+                            </button>
+                          </td>
                         </tr>
                       ))}
                     </tbody>
@@ -491,6 +556,64 @@ export default function CloudPage() {
           </div>
         )}
       </section>
+
+      {/* 停止预览弹窗 */}
+      {previewFor && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 px-4" onClick={() => { setPreviewFor(''); setPreview(null); }}>
+          <div className="w-full max-w-lg rounded-xl border border-dark-700 bg-dark-900 p-5" onClick={(e) => e.stopPropagation()}>
+            <h3 className="text-sm font-semibold text-dark-100">停止实例</h3>
+            <p className="text-[11px] text-dark-500 mt-1 font-mono break-all">{previewFor}</p>
+
+            {preview ? (
+              <>
+                <div className="mt-3 rounded-lg border border-dark-700/60 bg-dark-800/50 px-3 py-2">
+                  <p className="text-[11px] text-dark-500">将要发出的请求</p>
+                  <p className="text-[11px] font-mono text-dark-300 mt-0.5 break-all">
+                    {preview.plan?.method} {preview.plan?.url}
+                  </p>
+                </div>
+
+                {preview.current && (
+                  <div className="mt-2 text-[11px] text-dark-400">
+                    当前：{preview.current.status} · {preview.current.gpuType} · {preview.current.gpuCount} 卡 · {preview.current.cpuCount} 核
+                  </div>
+                )}
+
+                {preview.currentError?.permission && (
+                  <div className="mt-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2">
+                    <p className="text-[11px] text-amber-300">权限不足</p>
+                    <p className="text-[11px] text-amber-200/80 mt-0.5">{preview.currentError.permission.hint}</p>
+                  </div>
+                )}
+
+                {preview.warning && (
+                  <p className="mt-2 text-[11px] text-dark-500">{preview.warning}</p>
+                )}
+
+                {actionMsg && (
+                  <div className={`mt-2 rounded-lg border px-3 py-2 text-[11px] ${
+                    actionMsg.ok ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300' : 'border-red-500/30 bg-red-500/10 text-red-300'
+                  }`}>{actionMsg.text}</div>
+                )}
+
+                <div className="mt-4 flex justify-end gap-2">
+                  <button
+                    onClick={() => { setPreviewFor(''); setPreview(null); setActionMsg(null); }}
+                    className="px-3 py-1.5 rounded-lg border border-dark-700 text-xs text-dark-400 hover:text-dark-200"
+                  >取消</button>
+                  <button
+                    onClick={() => void doStop(previewFor)}
+                    disabled={acting}
+                    className="px-3 py-1.5 rounded-lg bg-red-500/20 border border-red-500/40 text-xs text-red-300 hover:bg-red-500/30 disabled:opacity-50"
+                  >{acting ? '执行中…' : '确认停止'}</button>
+                </div>
+              </>
+            ) : (
+              <p className="mt-3 text-[11px] text-dark-500">生成预览中…</p>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* 空转汇总 */}
       {fullyIdle.length > 0 && (

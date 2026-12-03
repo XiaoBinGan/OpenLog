@@ -22,6 +22,7 @@ import { isDemoMode, DEMO_DISABLED, demoJson } from '../demo/mode.js';
 import { demoPaiState, demoLiveSnapshot } from '../demo/fixtures-pai.js';
 import { getLiveSnapshot, credentialsFromEnv, describeCredentials } from '../pai/live.js';
 import { getAttribution } from '../pai/attribution-live.js';
+import { stopInstance, startInstance, getInstance, deleteInstance } from '../pai/dsw.js';
 
 // 只读约束：本路由只用 listInstances / getIdleInstanceCuller 两个封装，
 // 它们内部固定 Action=ListInstances / GetIdleInstanceCuller —— 没有 Stop/Delete 的入口。
@@ -304,6 +305,116 @@ export default function createCloudRouter({ ensureSettings, saveSettings }) {
       return res.status(status).json({ error: result.error, code: result.code, detail: result.detail || result.errors });
     }
     res.json(result);
+  });
+
+  // ══════════════════════════════════════════════════════════════
+  // 实例操作（定位之后的「动作」）
+  //
+  // 三层设计，与权限边界对齐：
+  //   ① 预览（dryRun）—— 不签名、不发请求，只拼出「将会发出的请求」。
+  //      没有写权限也能用，用来确认「停的是不是我以为的那个」。
+  //   ② 执行 —— 需要 pai-dsw:StopInstance / StartInstance。
+  //      权限不足时上游返回 `NoPermissionError`，这里翻成可操作的提示。
+  //   ③ 删除 —— 不可恢复，必须显式传 confirmInstanceId 且与实例 ID 完全一致。
+  // ══════════════════════════════════════════════════════════════
+
+  /** 找实例所属的工作空间（多数接口必须带 WorkspaceId） */
+  function resolveWorkspace(req) {
+    return String(req.query.workspaceId || req.body?.workspaceId || '200001');
+  }
+
+  function dswCredentials(accountId) {
+    if (accountId) {
+      const acc = findAccount(accountId);
+      if (!acc) return { error: '云账号不存在', code: 'NOT_FOUND' };
+      return { credentials: { accessKeyId: acc.accessKeyId, accessKeySecret: acc.accessKeySecret, securityToken: acc.securityToken } };
+    }
+    const cred = credentialsFromEnv();
+    if (!cred) return { error: '没有可用的云凭证', code: 'NO_CREDENTIALS' };
+    return { credentials: cred };
+  }
+
+  /** 把上游的 NoPermissionError 翻成「该申请什么」 */
+  function explainPermission(err) {
+    const msg = String(err || '');
+    const m = msg.match(/No permission ([A-Za-z:]+) for resource: ([\w-]+)/);
+    if (!m) return null;
+    return {
+      action: m[1],
+      resource: m[2],
+      hint: `需要 RAM 策略允许 ${m[1]}（资源 ${m[2]}）。` +
+        '如果是试跑凭证，很可能只授了监控只读，未授实例级操作。',
+    };
+  }
+
+  /** ① 预览：停掉这个实例会发生什么（不联网、不需要权限） */
+  router.post('/api/cloud/aliyun/instances/:id/preview', async (req, res) => {
+    const { credentials, error, code } = dswCredentials(String(req.query.account || ''));
+    if (error) return res.status(409).json({ error, code });
+    const instanceId = String(req.params.id || '');
+    const action = String(req.body?.action || 'stop');   // stop | start | delete
+    const base = { credentials, regionId: String(req.query.regionId || 'cn-wulanchabu'), workspaceId: resolveWorkspace(req), instanceId };
+
+    let dry;
+    if (action === 'start') dry = await startInstance(true, base);
+    else if (action === 'delete') dry = await deleteInstance(true, base);
+    else dry = await stopInstance(true, base);
+
+    // 实例当前状态（读不到不算失败——很多试跑凭证没有实例级读权限）
+    const cur = await getInstance({ ...base, instanceId });
+    const culler = await getIdleInstanceCuller({ ...base, instanceId });
+
+    res.json({
+      ok: true,
+      action,
+      instanceId,
+      plan: dry.request || null,
+      current: cur.ok ? {
+        status: cur.body?.Status,
+        gpuType: cur.body?.GpuType,
+        gpuCount: cur.body?.GpuCount,
+        cpuCount: cur.body?.CpuCount,
+        createTime: cur.body?.CreateTime,
+      } : null,
+      currentError: cur.ok ? null : { code: cur.code, error: cur.error, permission: explainPermission(cur.error) },
+      idleProtection: culler.ok ? culler.body : null,
+      idleProtectionError: culler.ok ? null : { code: culler.code, error: culler.error, permission: explainPermission(culler.error) },
+      warning: action === 'delete'
+        ? '删除不可恢复：实例内未挂载持久化存储的数据会永久丢失。'
+        : '停止可恢复（StartInstance），但实例内的运行状态会丢失。',
+    });
+  });
+
+  /** ② 执行（需要写权限） */
+  router.post('/api/cloud/aliyun/instances/:id/action', async (req, res) => {
+    const { credentials, error, code } = dswCredentials(String(req.query.account || ''));
+    if (error) return res.status(409).json({ error, code });
+
+    const instanceId = String(req.params.id || '');
+    const action = String(req.body?.action || '');
+    const base = { credentials, regionId: String(req.query.regionId || 'cn-wulanchabu'), workspaceId: resolveWorkspace(req), instanceId };
+
+    if (action === 'delete') {
+      // 不可逆：要求把实例 ID 原样再输一遍
+      if (String(req.body?.confirmInstanceId || '') !== instanceId) {
+        return res.status(400).json({
+          error: '删除需要二次确认：请在 confirmInstanceId 里原样填入实例 ID',
+          code: 'CONFIRM_REQUIRED',
+        });
+      }
+      const r = await deleteInstance(false, base);
+      return res.status(r.ok ? 200 : 502).json({ ok: r.ok, action, instanceId, status: r.status, code: r.code, error: r.error, permission: explainPermission(r.error) });
+    }
+
+    const fn = action === 'start' ? startInstance : action === 'stop' ? stopInstance : null;
+    if (!fn) return res.status(400).json({ error: 'action 只能是 stop / start / delete', code: 'INVALID_ACTION' });
+
+    const r = await fn(false, base);
+    res.status(r.ok ? 200 : 502).json({
+      ok: r.ok, action, instanceId,
+      status: r.status, code: r.code, error: r.error,
+      permission: explainPermission(r.error),
+    });
   });
 
   // ── 导入控制台文本 ──

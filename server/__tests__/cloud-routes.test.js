@@ -136,17 +136,40 @@ describe('配额接口的诚实状态', () => {
   });
 });
 
-describe('出站只读（源码级断言）', () => {
+/**
+ * 源码级断言 —— 从「禁止写操作」演进为「写操作必须走受控通道」。
+ *
+ * 最早的版本是「路由里不许出现任何写操作」，那对应「云服务只做观测」的阶段。
+ * 需求变成「能定位也要能操作」之后，禁止写就不再是正确的约束了 ——
+ * 但必须有新的约束顶上，否则写操作会以任何形式散落到路由里。
+ *
+ * 现在的三条底线：
+ *   1. 写操作只能从 dsw.js 导入（不许在路由里自己拼 URL / 自己签名）
+ *   2. 不可逆操作（delete）必须检查 confirmInstanceId
+ *   3. 预览路径（dryRun）不得调用真实写函数
+ */
+describe('写操作必须走受控通道（源码级断言）', () => {
   const src = fs.readFileSync(path.join(process.cwd(), 'server/routes/cloud.js'), 'utf8');
 
-  it('路由文件里不出现任何写操作 Action', () => {
-    for (const forbidden of ['StopInstance', 'DeleteInstance', 'CreateInstance', 'StartInstance', 'CreateIdleInstanceCuller']) {
-      expect(src, `${forbidden} 不该出现在云服务路由里`).not.toContain(forbidden);
+  it('写操作函数从 dsw.js 导入，而不是在路由里自己实现', () => {
+    expect(src).toMatch(/from '\.\.\/pai\/dsw\.js'/);
+    for (const fn of ['stopInstance', 'startInstance', 'deleteInstance']) {
+      expect(src, `${fn} 应从 dsw.js 导入`).toContain(fn);
     }
   });
 
-  it('调用的都是 List*/Get* 只读接口', () => {
-    expect(src).toContain('listInstances');
-    expect(src).toContain('getIdleInstanceCuller');
+  it('路由里不出现自己拼的写请求（不许裸 fetch 打 stop/delete 路径）', () => {
+    expect(src).not.toMatch(/fetch\([^)]*\/(stop|start)['"`]/);
+  });
+
+  it('删除必须要求 confirmInstanceId 二次确认', () => {
+    expect(src).toContain('confirmInstanceId');
+    expect(src).toContain('CONFIRM_REQUIRED');
+  });
+
+  it('预览走 dryRun（不真实执行）', () => {
+    expect(src).toMatch(/stopInstance\(true/);
+    expect(src).toMatch(/startInstance\(true/);
+    expect(src).toMatch(/deleteInstance\(true/);
   });
 });
