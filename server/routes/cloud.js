@@ -21,6 +21,7 @@ import { solveQueue, summarizeWaste } from '../pai/solver.js';
 import { isDemoMode, DEMO_DISABLED, demoJson } from '../demo/mode.js';
 import { demoPaiState, demoLiveSnapshot } from '../demo/fixtures-pai.js';
 import { getLiveSnapshot, credentialsFromEnv, describeCredentials } from '../pai/live.js';
+import { getAttribution } from '../pai/attribution-live.js';
 
 // 只读约束：本路由只用 listInstances / getIdleInstanceCuller 两个封装，
 // 它们内部固定 Action=ListInstances / GetIdleInstanceCuller —— 没有 Stop/Delete 的入口。
@@ -246,6 +247,63 @@ export default function createCloudRouter({ ensureSettings, saveSettings }) {
       return res.status(status).json({ error: snap.error, code: snap.code, detail: snap.errors });
     }
     res.json(snap);
+  });
+
+  /**
+   * 卡级归因：哪张 0% 卡被谁的哪个任务占着。
+   *
+   * 这是「发现浪费」和「能采取行动」之间的那一层：
+   * 只知道「13 张卡 0%」没法处理，知道「王骁的某个 DSW 占了 4 张一整天没算」才能找人。
+   *
+   * 成本：一次约 14 次上游调用（ListNodes + 逐节点 ListNodePods + 逐节点单卡指标 + 工作负载），
+   * 串行约 4 秒。所以和 live 一样带 60 秒缓存。
+   */
+  router.get('/api/cloud/aliyun/attribution', async (req, res) => {
+    if (isDemoMode()) {
+      const state = demoPaiState();
+      const live = () => import('../demo/fixtures-pai.js').then((m) => m.demoLiveSnapshot());
+      const liveSnap = await live();
+      // 演示：把 fixtures 里的实例当作「已归因」的结果直接给出来
+      const idle = state.instances.filter((i) => (i.idleMinutes || 0) >= 1440 && i.cards > 0);
+      const byWl = idle.map((i) => ({
+        workloadId: i.instanceId, workloadName: i.name, userName: i.userName || '演示用户',
+        workloadType: i.type.toLowerCase(), idleCards: i.cards, sampledCards: i.cards,
+        avgUtilization: 0, nodes: [],
+      }));
+      const users = new Map();
+      for (const w of byWl) {
+        const u = w.userName;
+        if (!users.has(u)) users.set(u, { userName: u, workloads: 0, idleCards: 0, sampledCards: 0 });
+        const v = users.get(u);
+        v.workloads += 1; v.idleCards += w.idleCards; v.sampledCards += w.sampledCards;
+      }
+      return res.json(demoJson({
+        ok: true, source: 'demo', credential: { accessKeyIdMasked: 'DEMO***', isSts: false },
+        quotaId: 'quota-default', regionId: 'cn-wulanchabu',
+        nodeCount: state.nodes.length, workloadCount: state.instances.length, podCount: state.instances.length,
+        summary: liveSnap.summary, byWorkload: byWl, byUser: [...users.values()],
+        unattributed: [], errors: [], cached: false,
+      }));
+    }
+
+    const quotaId = String(req.query.quotaId || '');
+    const regionId = String(req.query.regionId || 'cn-wulanchabu');
+    const windowMinutes = Math.min(1440, Math.max(5, Number(req.query.windowMinutes) || 60));
+    const force = req.query.force === '1';
+    const accountId = String(req.query.account || '');
+    let credentials;
+    if (accountId) {
+      const acc = findAccount(accountId);
+      if (!acc) return res.status(404).json({ error: '云账号不存在', code: 'NOT_FOUND' });
+      credentials = { accessKeyId: acc.accessKeyId, accessKeySecret: acc.accessKeySecret, securityToken: acc.securityToken };
+    }
+
+    const result = await getAttribution({ quotaId, regionId, credentials, windowMinutes, force });
+    if (!result.ok) {
+      const status = result.code === 'NO_CREDENTIALS' ? 409 : 502;
+      return res.status(status).json({ error: result.error, code: result.code, detail: result.detail || result.errors });
+    }
+    res.json(result);
   });
 
   // ── 导入控制台文本 ──

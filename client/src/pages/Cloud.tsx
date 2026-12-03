@@ -68,6 +68,23 @@ interface LiveSnapshot {
   cached?: boolean;
   error?: string;
 }
+interface AttributionWorkload {
+  workloadId: string; workloadName: string; userName: string; workloadType: string;
+  idleCards: number; sampledCards: number; avgUtilization: number | null; nodes?: string[];
+}
+interface AttributionUser {
+  userName: string; workloads: number; idleCards: number; sampledCards: number;
+}
+interface Attribution {
+  ok: boolean;
+  source?: string;
+  summary?: { totalCards: number; idleCards: number; attributedCards: number; unattributedCards: number; workloadsWithIdle: number };
+  byWorkload?: AttributionWorkload[];
+  byUser?: AttributionUser[];
+  nodeCount?: number; workloadCount?: number; podCount?: number;
+  cached?: boolean;
+  error?: string;
+}
 interface ReserveResult {
   ok: boolean;
   node?: string;
@@ -104,6 +121,8 @@ export default function CloudPage() {
   const [checking, setChecking] = useState(false);
   const [live, setLive] = useState<LiveSnapshot | null>(null);
   const [liveLoading, setLiveLoading] = useState(false);
+  const [attr, setAttr] = useState<Attribution | null>(null);
+  const [attrLoading, setAttrLoading] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -142,6 +161,25 @@ export default function CloudPage() {
   }, []);
 
   useEffect(() => { void loadLive(); }, [loadLive]);
+
+  /**
+   * 归因：哪张 0% 卡被谁的哪个任务占着。
+   * 一次要打约 14 个上游请求（串行约 4 秒），所以只在用户点开「归因」时才拉，
+   * 不在页面加载时自动触发 —— 否则每次进页面都要等 4 秒。
+   */
+  const loadAttribution = useCallback(async (force = false) => {
+    setAttrLoading(true);
+    try {
+      const q = new URLSearchParams({ quotaId: 'quota-default', regionId: 'cn-wulanchabu', windowMinutes: '60' });
+      if (force) q.set('force', '1');
+      const data = await apiFetch<Attribution>(`/api/cloud/aliyun/attribution?${q}`);
+      setAttr(data);
+    } catch (err) {
+      setAttr({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setAttrLoading(false);
+    }
+  }, []);
 
   // 包 useMemo：这三个派生数组进到下面的 useMemo 依赖里，
   // 每次都新建引用会让依赖永不相等（exhaustive-deps 警告的根因）。
@@ -342,6 +380,117 @@ export default function CloudPage() {
           )}
         </section>
       )}
+
+      {/* 浪费归因 */}
+      <section className="glass rounded-xl p-5">
+        <div className="flex items-center justify-between mb-3">
+          <div className="flex items-center gap-2">
+            <h2 className="text-sm font-semibold text-dark-200">浪费归因</h2>
+            <span className="text-[10px] text-dark-600">
+              把「哪张卡空转」接到「谁的哪个任务」
+            </span>
+            {attr?.cached && <span className="text-[10px] text-dark-600">缓存</span>}
+          </div>
+          <button
+            onClick={() => void loadAttribution()}
+            disabled={attrLoading}
+            className="text-[11px] px-2.5 py-1 rounded border border-dark-700 text-dark-400 hover:text-dark-200 disabled:opacity-50"
+          >
+            {attrLoading ? '归因中（约 4 秒）…' : attr ? '重新归因' : '开始归因'}
+          </button>
+        </div>
+
+        {!attr && !attrLoading && (
+          <p className="text-[11px] text-dark-500">
+            点「开始归因」—— 会读取每台节点上的 Pod 与卡号映射，把 0% 的卡对应到具体工作负载和人。
+            一次约 14 个上游请求，耗时 4 秒左右。
+          </p>
+        )}
+
+        {attr && !attr.ok && (
+          <p className="text-[11px] text-red-300">{attr.error || '归因失败'}</p>
+        )}
+
+        {attr?.ok && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2.5">
+                <p className="text-[11px] text-red-300/80">空转卡</p>
+                <p className="text-lg font-mono text-red-300 mt-0.5">
+                  {attr.summary?.idleCards ?? '—'}<span className="text-xs text-red-300/60 ml-1">/{attr.summary?.totalCards ?? '—'}</span>
+                </p>
+              </div>
+              <div className="rounded-lg border border-dark-700/60 bg-dark-800/40 px-3 py-2.5">
+                <p className="text-[11px] text-dark-500">已归因</p>
+                <p className="text-lg font-mono text-dark-100 mt-0.5">{attr.summary?.attributedCards ?? '—'}</p>
+              </div>
+              <div className="rounded-lg border border-dark-700/60 bg-dark-800/40 px-3 py-2.5">
+                <p className="text-[11px] text-dark-500">涉及工作负载</p>
+                <p className="text-lg font-mono text-dark-100 mt-0.5">{attr.summary?.workloadsWithIdle ?? '—'}</p>
+              </div>
+              <div className="rounded-lg border border-dark-700/60 bg-dark-800/40 px-3 py-2.5">
+                <p className="text-[11px] text-dark-500">按人（空转卡）</p>
+                <p className="text-sm font-mono text-dark-200 mt-0.5 truncate">
+                  {attr.byUser?.filter((u) => u.idleCards > 0).slice(0, 2).map((u) => `${u.userName.split('@')[0].slice(-8)}:${u.idleCards}`).join(' · ') || '—'}
+                </p>
+              </div>
+            </div>
+
+            {/* 按人 */}
+            {attr.byUser && attr.byUser.some((u) => u.idleCards > 0) && (
+              <div>
+                <p className="text-[11px] text-dark-500 mb-1.5">按人</p>
+                <div className="space-y-1">
+                  {attr.byUser.filter((u) => u.idleCards > 0).map((u) => (
+                    <div key={u.userName} className="flex items-center gap-2 text-[11px]">
+                      <span className="text-dark-400 w-52 truncate" title={u.userName}>{u.userName}</span>
+                      <div className="flex-1 h-1.5 rounded-full bg-dark-700 overflow-hidden">
+                        <div className="h-full bg-red-500" style={{ width: `${Math.min(100, (u.idleCards / Math.max(1, attr.summary?.idleCards ?? 1)) * 100)}%` }} />
+                      </div>
+                      <span className="w-20 text-right font-mono text-red-300">{u.idleCards} / {u.sampledCards} 卡</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* 按工作负载 */}
+            {attr.byWorkload && attr.byWorkload.filter((w) => w.idleCards > 0).length > 0 && (
+              <div>
+                <p className="text-[11px] text-dark-500 mb-1.5">按工作负载（只列有空转卡的）</p>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="text-dark-500 border-b border-dark-700/60">
+                        <th className="text-left py-1.5 pr-3 font-normal">工作负载</th>
+                        <th className="text-left py-1.5 pr-3 font-normal">类型</th>
+                        <th className="text-right py-1.5 pr-3 font-normal">空转</th>
+                        <th className="text-right py-1.5 pr-3 font-normal">均值</th>
+                        <th className="text-left py-1.5 font-normal">用户</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {attr.byWorkload.filter((w) => w.idleCards > 0).map((w) => (
+                        <tr key={w.workloadId} className="border-b border-dark-800/60 last:border-0">
+                          <td className="py-1.5 pr-3 text-dark-300 truncate max-w-[240px]" title={w.workloadId}>{w.workloadName || w.workloadId}</td>
+                          <td className="py-1.5 pr-3">
+                            <span className={`px-1.5 py-0.5 rounded text-[10px] ${w.workloadType === 'dlc' ? 'bg-purple-500/20 text-purple-300' : 'bg-sky-500/20 text-sky-300'}`}>
+                              {w.workloadType?.toUpperCase()}
+                            </span>
+                          </td>
+                          <td className="py-1.5 pr-3 text-right font-mono text-red-300">{w.idleCards}/{w.sampledCards}</td>
+                          <td className="py-1.5 pr-3 text-right font-mono text-dark-500">{w.avgUtilization ?? '—'}%</td>
+                          <td className="py-1.5 text-dark-400 truncate max-w-[180px]" title={w.userName}>{w.userName || '—'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
 
       {/* 空转汇总 */}
       {fullyIdle.length > 0 && (
