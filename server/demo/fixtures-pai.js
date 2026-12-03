@@ -95,3 +95,40 @@ export function demoPaiState() {
     skippedLines: 0,
   };
 }
+
+/**
+ * 演示用的「实时利用率」快照（与 /api/cloud/aliyun/live 同形状）。
+ *
+ * 数字与报告一致：90 张已分配里 21 张一次都没算，配额利用率 55.5%。
+ * 每节点的利用率故意拉开差距 —— 演示时一眼能看出「同一配额下差异 3 倍」这件事。
+ */
+export function demoLiveSnapshot() {
+  const nodes = [
+    { nodeId: 'lingjdemo0000-mgr6w8wbycmc5iyn-0', allocatedCards: 16, sampledCards: 16, zeroUtilCards: 0, avgUtilization: 91.3 },
+    { nodeId: 'lingjdemo0000-mgr6w8wbjhai9h41-0', allocatedCards: 16, sampledCards: 16, zeroUtilCards: 0, avgUtilization: 99.5 },
+    { nodeId: 'lingjdemo0000-mgl5qvbe885koid7-0', allocatedCards: 14, sampledCards: 14, zeroUtilCards: 9, avgUtilization: 18.7 },
+    { nodeId: 'lingjdemo0000-mgl5qvbe09xq8x0t-0', allocatedCards: 16, sampledCards: 16, zeroUtilCards: 8, avgUtilization: 12.4 },
+    { nodeId: 'lingjdemo0000-mg1yz91qicimbsg8-0', allocatedCards: 12, sampledCards: 12, zeroUtilCards: 4, avgUtilization: 44.5 },
+    { nodeId: 'lingjdemo0000-mg1yz91qibbq2vz7-0', allocatedCards: 16, sampledCards: 16, zeroUtilCards: 0, avgUtilization: 76.8 },
+  ];
+  return {
+    ok: true,
+    source: 'cms',
+    credential: { accessKeyIdMasked: 'DEMO***', isSts: false },
+    quotaId: 'quota-default',
+    regionId: 'cn-wulanchabu',
+    window: { startTime: '2026-11-25 02:11:00', endTime: '2026-11-26 02:11:00', period: 300 },
+    allocatedCards: 90,
+    totalCards: 96,
+    utilizationPercent: 55.5,
+    summary: {
+      nodeCount: 6, allocatedCardsSum: 90,
+      sampledCards: 90, zeroUtilCards: 21, zeroUtilRatio: 23.3,
+    },
+    nodes,
+    cards: [],
+    waste: { zeroUtilCards: 21, effectiveIdleCards: 40.1 },
+    errors: [],
+    cached: false,
+  };
+}

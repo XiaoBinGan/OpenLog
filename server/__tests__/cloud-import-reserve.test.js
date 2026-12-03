@@ -279,3 +279,36 @@ describe('演示模式（OPENLOG_DEMO=1）', () => {
     expect(JSON.stringify(a)).toBe(JSON.stringify(b));
   });
 });
+
+describe('演示模式：实时利用率也有数据（不能只剩半个页面）', () => {
+  const prev = process.env.OPENLOG_DEMO;
+  beforeEach(() => { process.env.OPENLOG_DEMO = '1'; });
+  afterEach(() => {
+    if (prev === undefined) delete process.env.OPENLOG_DEMO;
+    else process.env.OPENLOG_DEMO = prev;
+  });
+
+  it('/live 返回演示快照，并带 demo 标记', async () => {
+    const r = await fetch(`${base}/api/cloud/aliyun/live?quotaId=q&regionId=r`).then((x) => x.json());
+    expect(r.ok).toBe(true);
+    expect(r.demo).toBe(true);
+    expect(r.allocatedCards).toBe(90);
+    expect(r.totalCards).toBe(96);
+    expect(r.utilizationPercent).toBe(55.5);
+    expect(r.waste.zeroUtilCards).toBe(21);
+    expect(r.nodes).toHaveLength(6);
+  });
+
+  it('每节点利用率拉开差距（演示要能看出「同配额下差 3 倍」）', async () => {
+    const r = await fetch(`${base}/api/cloud/aliyun/live?quotaId=q&regionId=r`).then((x) => x.json());
+    const utils = r.nodes.map((n) => n.avgUtilization);
+    expect(Math.max(...utils)).toBeGreaterThan(90);
+    expect(Math.min(...utils)).toBeLessThan(20);
+  });
+
+  it('/live/config 在演示模式下也说可用（而不是「没配凭证」）', async () => {
+    const r = await fetch(`${base}/api/cloud/aliyun/live/config`).then((x) => x.json());
+    expect(r.available).toBe(true);
+    expect(r.demo).toBe(true);
+  });
+});

@@ -19,7 +19,7 @@ import { summarizeProtection } from '../pai/audit.js';
 import { parseConsoleText, parseQuotaCards, toSolverInput } from '../pai/parse-console.js';
 import { solveQueue, summarizeWaste } from '../pai/solver.js';
 import { isDemoMode, DEMO_DISABLED, demoJson } from '../demo/mode.js';
-import { demoPaiState } from '../demo/fixtures-pai.js';
+import { demoPaiState, demoLiveSnapshot } from '../demo/fixtures-pai.js';
 import { getLiveSnapshot, credentialsFromEnv, describeCredentials } from '../pai/live.js';
 
 // 只读约束：本路由只用 listInstances / getIdleInstanceCuller 两个封装，
@@ -204,6 +204,9 @@ export default function createCloudRouter({ ensureSettings, saveSettings }) {
 
   /** 当前可用的实时采集配置（给页面判断「能不能开实时模式」） */
   router.get('/api/cloud/aliyun/live/config', (req, res) => {
+    if (isDemoMode()) {
+      return res.json({ available: true, credential: { accessKeyIdMasked: 'DEMO***', isSts: false }, hint: null, demo: true });
+    }
     const cred = credentialsFromEnv();
     res.json({
       available: Boolean(cred),
@@ -216,7 +219,8 @@ export default function createCloudRouter({ ensureSettings, saveSettings }) {
 
   /** 实时快照 */
   router.get('/api/cloud/aliyun/live', async (req, res) => {
-    if (isDemoMode()) return res.status(409).json(DEMO_DISABLED);
+    // 演示模式：给一份同形状的快照，让「实时利用率」这块也能展示
+    if (isDemoMode()) return res.json(demoJson(demoLiveSnapshot()));
 
     const quotaId = String(req.query.quotaId || '');
     const regionId = String(req.query.regionId || 'cn-wulanchabu');
