@@ -51,6 +51,7 @@ import createModelsRouter from './routes/models.js';
 import createDbRouter from './routes/db-info.js';
 import createRemoteRouter from './routes/remote.js';
 import { createStatsScheduler } from './stats-scheduler.js';
+import { createDigestScheduler } from './pai/digest-scheduler.js';
 import { mapLimit } from './concurrency.js';
 import createSettingsRouter, { SENSITIVE_KEYS } from './routes/settings.js';
 import createDockerRouter from './routes/docker.js';
@@ -3764,6 +3765,11 @@ function startMaintenance() {
   if (maintenanceTimer) clearInterval(maintenanceTimer);
   const configured = Number(process.env.OPENLOG_MAINTENANCE_INTERVAL_MS);
   const interval = Number.isFinite(configured) && configured > 0 ? configured : 60_000;
+  // PAI 算力日报：每天北京时间 N 点（默认 9）生成并推送到 webhook。
+  // 没配 OPENLOG_PAI_DIGEST_WEBHOOK 时只生成、不推送 —— 也是一个有用的「每日跑通」检查。
+  const paiDigestScheduler = createDigestScheduler({ dataDir: process.env.OPENLOG_DATA_DIR || undefined });
+  paiDigestScheduler.start();
+
   maintenanceTimer = setInterval(() => {
     pruneEphemeralMaps();
     runRetention().catch(err => console.error('[Maintenance] 保留策略执行失败:', errorMessage(err)));
