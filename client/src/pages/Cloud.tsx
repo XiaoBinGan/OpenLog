@@ -640,7 +640,50 @@ export default function CloudPage() {
         </section>
       )}
 
-      {/* ② 节点表 */}
+      {/* ② 节点表：优先用导入的 state（含 CPU/内存明细），没有就用实时采集的节点数据 */}
+      {nodes.length === 0 && live?.ok && (live.nodes?.length ?? 0) > 0 && (
+        <section className="glass rounded-xl p-5">
+          <div className="flex items-center justify-between mb-3">
+            <h2 className="text-sm font-semibold text-dark-200">节点（{live.nodes?.length} 台）</h2>
+            <span className="text-[11px] text-dark-600">来自云监控 —— 只有卡数与利用率，CPU/内存明细需导入控制台表格</span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="text-dark-500 border-b border-dark-700/60">
+                  <th className="text-left py-2 pr-3 font-normal">节点</th>
+                  <th className="text-right py-2 pr-3 font-normal">已分配卡</th>
+                  <th className="text-right py-2 pr-3 font-normal">平均利用率</th>
+                  <th className="text-right py-2 font-normal">0% 卡</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(live.nodes || []).map((n) => {
+                  const util = n.avgUtilization ?? 0;
+                  return (
+                    <tr key={n.nodeId} className="border-b border-dark-800/60 last:border-0">
+                      <td className="py-2 pr-3 font-mono text-dark-300 truncate max-w-[280px]" title={n.nodeId}>
+                        {n.nodeId.replace(/^lingj[a-z0-9]+-/, '…-')}
+                      </td>
+                      <td className="py-2 pr-3 text-right font-mono text-dark-200">{n.allocatedCards}</td>
+                      <td className="py-2 pr-3 text-right">
+                        <div className="flex items-center justify-end gap-2">
+                          <div className="w-16 h-1.5 rounded-full bg-dark-700 overflow-hidden">
+                            <div className={`h-full ${util < 40 ? 'bg-red-500' : util < 70 ? 'bg-amber-500' : 'bg-emerald-500'}`} style={{ width: `${Math.min(100, util)}%` }} />
+                          </div>
+                          <span className="font-mono text-dark-400 w-12 text-right">{util.toFixed(1)}%</span>
+                        </div>
+                      </td>
+                      <td className={`py-2 text-right font-mono ${n.zeroUtilCards > 0 ? 'text-red-300' : 'text-dark-600'}`}>{n.zeroUtilCards}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
       {nodes.length > 0 && (
         <section className="glass rounded-xl p-5">
           <h2 className="text-sm font-semibold text-dark-200 mb-3">节点（{nodes.length} 台）</h2>
