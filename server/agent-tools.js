@@ -173,6 +173,8 @@ const READ_TOOLS = new Set([
   'list_metrics', 'query_metrics', 'local_system_stats', 'local_log_files', 'local_read_log',
   // K8s / AI Infra 只读查询（不弹确认，否则一次排障要点十几次）
   'k8s_clusters', 'k8s_overview', 'k8s_pods', 'infra_services',
+  // 云服务（阿里云 PAI）只读查询：配额/利用率/归因，都是纯查询
+  'cloud_pai_status', 'cloud_pai_idle',
   'local_system_stats', 'local_log_files', 'local_read_log',
 ]);
 

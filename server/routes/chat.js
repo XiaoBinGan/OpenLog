@@ -61,6 +61,8 @@ const ASSISTANT_TOOLS = [
   { type: 'function', function: { name: 'k8s_overview', description: '集群总览：节点（就绪/版本/内部IP/GPU 可分配）、Pod 计数、未就绪工作负载、Warning 事件数。回答"几个节点""有没有异常"用这个，clusterId 可省略。不要用 SSH 或 docker 工具查集群。', parameters: { type: 'object', properties: { clusterId: { type: 'string', description: '集群 id；省略则用第一个启用的集群' } } } } },
   { type: 'function', function: { name: 'k8s_pods', description: 'Pod 明细（阶段/就绪/重启次数/节点/vGPU 配额）。查 CrashLoopBackOff / OOMKilled / 反复重启用这个。', parameters: { type: 'object', properties: { clusterId: { type: 'string' }, namespace: { type: 'string' }, onlyUnhealthy: { type: 'boolean', description: 'true 时只返回未就绪/重启过/非 Running 的 Pod' }, limit: { type: 'number', description: '最多返回多少条，默认 30' } } } } },
   { type: 'function', function: { name: 'infra_services', description: 'AI Infra 里定义的模型服务：引擎、vGPU 配额、实测显存（measuredMemMiB）、最近门禁结论。回答"哪个服务配额给多了""谁占着卡"用这个。', parameters: { type: 'object', properties: {} } } },
+  { type: 'function', function: { name: 'cloud_pai_status', description: '阿里云 PAI 算力现状：配额已分配/总量、GPU 利用率、一次都没算的卡数、每台节点的利用率与 0% 卡数。回答"云服务现在什么情况""还剩几张卡""哪台节点最差"用这个。数据来自云监控（acs_pai_quota），不是 K8s。', parameters: { type: 'object', properties: { quotaId: { type: 'string', description: '配额 ID，默认取 OPENLOG_PAI_QUOTA 或 quota-default' }, force: { type: 'boolean', description: 'true 时跳过 60 秒缓存重新采集' } } } } },
+  { type: 'function', function: { name: 'cloud_pai_idle', description: '把「0% 的卡」归因到具体工作负载与责任人（读取每台节点上的 Pod 与卡号映射）。回答"谁占着卡不用""哪个实例在浪费"用这个。注意：一次约 14 个上游请求、耗时约 4 秒；只想知道水位用 cloud_pai_status 就够。', parameters: { type: 'object', properties: { quotaId: { type: 'string' } } } } },
   // ── 远程代码/配置读写（错误定位 + 修复）──
   ...AGENT_TOOLS,
   // ── 时序库（PromQL）──

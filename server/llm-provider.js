@@ -393,36 +393,83 @@ export function renderToolsAsText(tools) {
  * 解析模型输出里的文本工具协议。
  * @returns {{ kind:'tool', tool:string, args:object } | { kind:'final', content:string } | { kind:'text', content:string }}
  */
+/**
+ * 从一段文本里摘出第一个「括号平衡」的 JSON 对象。
+ *
+ * 为什么需要它：模型输出多行 JSON 时，按行切会切坏；而按 `TOOL_CALL:` 切出来的
+ * 段尾还可能粘着解释文字或第二个调用的残片。平衡扫描能稳稳拿到完整对象。
+ */
+function extractFirstJsonObject(text) {
+  const start = text.indexOf('{');
+  if (start < 0) return null;
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inStr) {
+      if (esc) { esc = false; continue; }
+      if (ch === '\\') { esc = true; continue; }
+      if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') { inStr = true; continue; }
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return text.slice(start, i + 1);
+    }
+  }
+  return null;
+}
+
+/**
+ * 解析文本协议下的 TOOL_CALL。
+ *
+ * ⚠️ 必须支持**一次输出多个**。模型在「查一遍再说」时很自然一次吐三个（实测：
+ * 问「云服务现在什么情况」时输出了 remote_servers / k8s_clusters / infra_services 三条）。
+ * 旧实现用 `/TOOL_CALL\s*[:：]\s*([\s\S]*?)(?:\n\s*FINAL|$)/` 只抓第一段、一直抓到结尾，
+ * 于是捕获到的是三段 JSON 拼在一起 → JSON.parse 失败 → 落回 `text` →
+ * **三个工具一个都没执行，用户只看到满屏 TOOL_CALL 原文**。
+ *
+ * 返回形状：
+ *   { kind:'tool',  tool, args }          单个调用（保持旧契约）
+ *   { kind:'tools', calls:[{tool,args}] } 多个调用
+ *   { kind:'final', content }             最终回答
+ *   { kind:'text',  content }             普通文本
+ */
 export function parseToolProtocol(raw) {
   const text = String(raw || '').trim();
   if (!text) return { kind: 'text', content: '' };
 
-  // TOOL_CALL: {...}
-  const toolMatch = text.match(/TOOL_CALL\s*[:：]\s*([\s\S]*?)(?:\n\s*FINAL\s*[:：]|$)/i);
-  if (toolMatch) {
-    const jsonText = toolMatch[1].trim();
+  const segments = text.split(/TOOL_CALL\s*[:：]/i).slice(1);
+  const calls = [];
+  for (const rawSeg of segments) {
+    // 每段只取到 FINAL 之前
+    const seg = rawSeg.split(/FINAL\s*[:：]/i)[0];
+    let parsed = null;
+    const trimmed = seg.trim();
     try {
-      const parsed = JSON.parse(jsonText);
-      const tool = parsed.tool || parsed.name;
-      const args = parsed.args || parsed.arguments || {};
-      if (typeof tool === 'string' && tool) {
-        return { kind: 'tool', tool, args: args && typeof args === 'object' ? args : {} };
-      }
+      parsed = JSON.parse(trimmed);
     } catch {
-      // 常见容错：模型输出 ```json ... ``` 包裹
-      const fenced = jsonText.match(/```(?:json)?\s*([\s\S]*?)```/i);
+      const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
       if (fenced) {
-        try {
-          const parsed = JSON.parse(fenced[1].trim());
-          const tool = parsed.tool || parsed.name;
-          if (typeof tool === 'string' && tool) {
-            return { kind: 'tool', tool, args: parsed.args || parsed.arguments || {} };
-          }
-        } catch { /* 落回 final */ }
+        try { parsed = JSON.parse(fenced[1].trim()); } catch { /* 继续兜底 */ }
+      }
+      if (!parsed) {
+        const obj = extractFirstJsonObject(trimmed);
+        if (obj) { try { parsed = JSON.parse(obj); } catch { /* 放弃这一段 */ } }
       }
     }
-    return { kind: 'text', content: text };
+    if (!parsed) continue;
+    const tool = parsed.tool || parsed.name;
+    if (typeof tool !== 'string' || !tool) continue;
+    const args = parsed.args || parsed.arguments || {};
+    calls.push({ tool, args: args && typeof args === 'object' ? args : {} });
   }
+
+  if (calls.length === 1) return { kind: 'tool', tool: calls[0].tool, args: calls[0].args };
+  if (calls.length > 1) return { kind: 'tools', calls };
 
   const finalMatch = text.match(/FINAL\s*[:：]\s*([\s\S]*)$/i);
   if (finalMatch) return { kind: 'final', content: finalMatch[1].trim() };
@@ -430,7 +477,6 @@ export function parseToolProtocol(raw) {
   return { kind: 'text', content: text };
 }
 
-/** 把工具结果格式化成文本协议下的一轮观察 */
 export function renderToolResultForTextProtocol(tool, result) {
   let body;
   try {

@@ -90,7 +90,7 @@ export function createChatRunner({ ensureSettings, executeAssistantTool, pending
    * @returns {Promise<{result: object}>} result.error 表示被拒或执行失败
    */
 /** 不接受任何参数的工具：缓存键只看名字，避免模型硬塞无关字段 */
-const NO_ARG_TOOLS = new Set(['k8s_clusters', 'remote_servers', 'infra_services', 'local_system_stats', 'local_log_files']);
+const NO_ARG_TOOLS = new Set(['k8s_clusters', 'remote_servers', 'infra_services', 'local_system_stats', 'local_log_files', 'cloud_pai_status', 'cloud_pai_idle']);
 
 /**
  * 归一化工具参数，让"语义相同"的调用落到同一个缓存键上。
@@ -904,6 +904,27 @@ function stableStringify(value) {
           const { result } = await runToolWithGuard({ name: parsed.tool, arguments: JSON.stringify(parsed.args) }, parsed.args, res, approvedOps, toolResultCache);
           anyToolExecuted = true;
           messages.push({ role: 'user', content: renderToolResultForTextProtocol(parsed.tool, result) });
+          continue;
+        }
+
+        /**
+         * 一次输出多个 TOOL_CALL —— 串行执行后把结果拼成一轮观察。
+         *
+         * 串行而不是并行：写类/危险类工具可能需要弹确认框，并行会让多个确认框
+         * 同时挂起（用户根本分不清点的是哪个）。
+         */
+        if (parsed.kind === 'tools' && parsed.calls.length > 0) {
+          messages.push({ role: 'assistant', content: contentAcc || null });
+          const observations = [];
+          for (const call of parsed.calls) {
+            const { result } = await runToolWithGuard(
+              { name: call.tool, arguments: JSON.stringify(call.args) },
+              call.args, res, approvedOps, toolResultCache,
+            );
+            anyToolExecuted = true;
+            observations.push(renderToolResultForTextProtocol(call.tool, result));
+          }
+          messages.push({ role: 'user', content: observations.join('\n\n') });
           continue;
         }
 

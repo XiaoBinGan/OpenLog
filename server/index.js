@@ -52,6 +52,8 @@ import createDbRouter from './routes/db-info.js';
 import createRemoteRouter from './routes/remote.js';
 import { createStatsScheduler } from './stats-scheduler.js';
 import { createDigestScheduler } from './pai/digest-scheduler.js';
+import { getLiveSnapshot } from './pai/live.js';
+import { getAttribution } from './pai/attribution-live.js';
 import { mapLimit } from './concurrency.js';
 import createSettingsRouter, { SENSITIVE_KEYS } from './routes/settings.js';
 import createDockerRouter from './routes/docker.js';
@@ -2915,6 +2917,64 @@ async function executeAssistantTool(name, args, hooks = {}) {
         }
         const limit = Math.min(Math.max(Number(args.limit) || 30, 1), 200);
         return { total: pods.length, returned: Math.min(pods.length, limit), pods: pods.slice(0, limit) };
+      }
+      // ── 云服务（阿里云 PAI）──
+      //
+      // 为什么单独两个工具而不是合并成一个：
+      //   status 走 60 秒缓存的快照（快，秒回），idle 要走 14 次上游请求做归因（约 4 秒）。
+      //   模型问「还剩几张卡」时不该等 4 秒；问「谁在浪费」时不该只回水位。
+      case 'cloud_pai_status': {
+        const quotaId = String(args.quotaId || process.env.OPENLOG_PAI_QUOTA || 'quota-default');
+        const snap = await getLiveSnapshot({
+          quotaId,
+          regionId: process.env.OPENLOG_PAI_REGION || 'cn-wulanchabu',
+          windowMinutes: 60,
+          force: args.force === true,
+        });
+        if (!snap.ok) {
+          return { error: snap.error, code: snap.code, hint: snap.code === 'NO_CREDENTIALS'
+            ? '需要在环境变量里配 ALIBABA_CLOUD_ACCESS_KEY_ID / _SECRET（或设置页配云账号）'
+            : undefined };
+        }
+        return {
+          quotaId: snap.quotaId,
+          allocatedCards: snap.allocatedCards,
+          totalCards: snap.totalCards,
+          utilizationPercent: snap.utilizationPercent,
+          zeroUtilCards: snap.waste?.zeroUtilCards,
+          sampledCards: snap.summary?.sampledCards,
+          effectiveIdleCards: snap.waste?.effectiveIdleCards,
+          nodes: (snap.nodes || []).map((n) => ({
+            node: n.nodeId,
+            allocated: n.allocatedCards,
+            avgUtilization: n.avgUtilization,
+            zeroUtilCards: n.zeroUtilCards,
+          })),
+          window: snap.window,
+          cached: snap.cached,
+        };
+      }
+      case 'cloud_pai_idle': {
+        const quotaId = String(args.quotaId || process.env.OPENLOG_PAI_QUOTA || 'quota-default');
+        const attr = await getAttribution({
+          quotaId,
+          regionId: process.env.OPENLOG_PAI_REGION || 'cn-wulanchabu',
+          windowMinutes: 60,
+        });
+        if (!attr.ok) return { error: attr.error, code: attr.code };
+        return {
+          summary: attr.summary,
+          byUser: (attr.byUser || []).filter((u) => u.idleCards > 0).slice(0, 10),
+          byWorkload: (attr.byWorkload || []).filter((w) => w.idleCards > 0).slice(0, 15).map((w) => ({
+            workload: w.workloadName || w.workloadId,
+            type: w.workloadType,
+            idleCards: w.idleCards,
+            sampledCards: w.sampledCards,
+            avgUtilization: w.avgUtilization,
+            user: w.userName,
+          })),
+          note: 'DLC 的低利用率来自数据加载/落盘，停掉会丢训练进度，不算浪费；真正的浪费是那些 0% 的 DSW。',
+        };
       }
       case 'infra_services': {
         const services = Array.isArray(settings.infraServices) ? settings.infraServices : [];
