@@ -22,6 +22,8 @@ import { isDemoMode, DEMO_DISABLED, demoJson } from '../demo/mode.js';
 import { demoPaiState, demoLiveSnapshot } from '../demo/fixtures-pai.js';
 import { getLiveSnapshot, credentialsFromEnv, describeCredentials } from '../pai/live.js';
 import { getAttribution } from '../pai/attribution-live.js';
+import { DEFAULT_POLICY, normalizePolicy, classifyWaste } from '../pai/policy.js';
+import { buildDailyDigest, consoleUrlFor } from '../pai/digest.js';
 import { stopInstance, startInstance, getInstance, deleteInstance } from '../pai/dsw.js';
 
 // 只读约束：本路由只用 listInstances / getIdleInstanceCuller 两个封装，
@@ -415,6 +417,102 @@ export default function createCloudRouter({ ensureSettings, saveSettings }) {
       status: r.status, code: r.code, error: r.error,
       permission: explainPermission(r.error),
     });
+  });
+
+  // ══════════════════════════════════════════════════════════════
+  // 闲置策略 + 日报（无写权限时的管控）
+  //
+  // 自动停止需要写权限，而试跑凭证只有监控只读。但闲置 DSW 的成因绝大多数是
+  // 「忘了关」—— 一份每天准时出现的清单，本身就是有效管控：不做事，只说话。
+  // ══════════════════════════════════════════════════════════════
+
+  const policyFile = path.join(dataDir, 'pai-policy.json');
+
+  function readPolicy() {
+    try {
+      return normalizePolicy(JSON.parse(fs.readFileSync(policyFile, 'utf8')));
+    } catch {
+      return normalizePolicy(DEFAULT_POLICY);
+    }
+  }
+
+  function writePolicy(next) {
+    try {
+      fs.mkdirSync(dataDir, { recursive: true });
+      fs.writeFileSync(policyFile, JSON.stringify(next, null, 2), 'utf8');
+      return true;
+    } catch (err) {
+      console.warn(`[Cloud] 策略落盘失败：${err?.message || err}`);
+      return false;
+    }
+  }
+
+  router.get('/api/cloud/aliyun/policy', (req, res) => {
+    res.json({ policy: readPolicy(), defaults: DEFAULT_POLICY });
+  });
+
+  router.put('/api/cloud/aliyun/policy', (req, res) => {
+    const next = normalizePolicy(req.body || {});
+    const persisted = writePolicy(next);
+    res.json({ success: true, persisted, policy: next });
+  });
+
+  /** 生成日报（只生成不发送，页面用来预览） */
+  router.get('/api/cloud/aliyun/digest', async (req, res) => {
+    const quotaId = String(req.query.quotaId || 'quota-default');
+    const regionId = String(req.query.regionId || 'cn-wulanchabu');
+    const policy = readPolicy();
+
+    const attr = await getAttribution({ quotaId, regionId, windowMinutes: 60 });
+    if (!attr.ok) {
+      return res.status(502).json({ error: `归因失败：${attr.error}`, code: attr.code });
+    }
+    const classification = classifyWaste(attr, policy);
+    const digest = buildDailyDigest({
+      classification,
+      quotaId,
+      regionId,
+      consoleUrl: consoleUrlFor({ regionId, workspaceId: '200001', quotaId }),
+    });
+    res.json({
+      ok: true,
+      ...digest,
+      classification,
+      dataAge: attr.window?.endTime || null,
+      cached: attr.cached || false,
+    });
+  });
+
+  /** 把日报推到一个 webhook（飞书/钉钉/企业微信都吃 markdown） */
+  router.post('/api/cloud/aliyun/digest/send', async (req, res) => {
+    const url = String(req.body?.webhookUrl || process.env.OPENLOG_PAI_DIGEST_WEBHOOK || '');
+    if (!url) {
+      return res.status(400).json({
+        error: '缺少 webhookUrl（也可以在环境变量 OPENLOG_PAI_DIGEST_WEBHOOK 里配一个默认值）',
+        code: 'NO_WEBHOOK',
+      });
+    }
+    const digest = String(req.body?.markdown || '');
+    if (!digest) return res.status(400).json({ error: 'markdown 为空', code: 'EMPTY_DIGEST' });
+
+    try {
+      const r = await fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        // 飞书要 {msg_type, content:{text}}；钉钉/企微要 {msgtype, markdown:{content}}。
+        // 同时带两套字段，多数 webhook 会忽略不认识的那些。
+        body: JSON.stringify({
+          msg_type: 'text',
+          content: { text: digest },
+          msgtype: 'markdown',
+          markdown: { title: 'PAI 算力日报', text: digest },
+        }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      return res.json({ ok: r.ok, status: r.status });
+    } catch (err) {
+      return res.status(502).json({ error: `推送失败：${err?.message || err}`, code: 'SEND_FAILED' });
+    }
   });
 
   // ── 导入控制台文本 ──

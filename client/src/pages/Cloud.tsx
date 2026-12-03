@@ -18,7 +18,7 @@
  *   · 配置了云账号        → 走 PAI OpenAPI 自动采集（等权限）
  */
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Cloud, Plug, RefreshCw, Send, TrendingDown } from 'lucide-react';
+import { Cloud, FileText, Plug, RefreshCw, Send, Settings2, TrendingDown } from 'lucide-react';
 import { apiFetch } from '../api/client';
 
 interface QuotaRow {
@@ -99,6 +99,11 @@ interface Attribution {
   cached?: boolean;
   error?: string;
 }
+interface PaiPolicy {
+  enabled: boolean; warnHours: number; alertHours: number; criticalHours: number;
+  minIdleCards: number; onlyDsw: boolean;
+}
+interface DigestResult { ok: boolean; title?: string; markdown?: string; level?: string; hasIssue?: boolean; error?: string }
 interface ReserveResult {
   ok: boolean;
   node?: string;
@@ -140,6 +145,11 @@ export default function CloudPage() {
   const [preview, setPreview] = useState<ActionPreview | null>(null);
   const [previewFor, setPreviewFor] = useState<string>('');
   const [acting, setActing] = useState(false);
+  const [policy, setPolicy] = useState<PaiPolicy | null>(null);
+  const [digest, setDigest] = useState<DigestResult | null>(null);
+  const [digestLoading, setDigestLoading] = useState(false);
+  const [webhook, setWebhook] = useState('');
+  const [pushMsg, setPushMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [actionMsg, setActionMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const load = useCallback(async () => {
@@ -179,6 +189,44 @@ export default function CloudPage() {
   }, []);
 
   useEffect(() => { void loadLive(); }, [loadLive]);
+
+  useEffect(() => {
+    apiFetch<{ policy: PaiPolicy }>('/api/cloud/aliyun/policy')
+      .then((r) => setPolicy(r.policy))
+      .catch(() => undefined);
+  }, []);
+
+  const savePolicy = async (next: PaiPolicy) => {
+    setPolicy(next);
+    try {
+      await apiFetch('/api/cloud/aliyun/policy', { method: 'PUT', body: JSON.stringify(next) });
+    } catch { /* 保存失败不回滚 UI，下次刷新会拿到服务端的值 */ }
+  };
+
+  const genDigest = async () => {
+    setDigestLoading(true);
+    setDigest(null);
+    try {
+      const d = await apiFetch<DigestResult>('/api/cloud/aliyun/digest?quotaId=quota-default&regionId=cn-wulanchabu');
+      setDigest(d);
+    } catch (err) {
+      setDigest({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setDigestLoading(false);
+    }
+  };
+
+  const pushDigest = async () => {
+    setPushMsg(null);
+    try {
+      const r = await apiFetch<{ ok: boolean; status?: number }>('/api/cloud/aliyun/digest/send', {
+        method: 'POST', body: JSON.stringify({ markdown: digest?.markdown, webhookUrl: webhook }),
+      });
+      setPushMsg({ ok: r.ok, text: r.ok ? '已推送' : `推送失败（HTTP ${r.status}）` });
+    } catch (err) {
+      setPushMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    }
+  };
 
   /** 预览：不联网、不签名，只拼出将要发出的请求 + 权限缺口 */
   const openPreview = async (instanceId: string) => {
@@ -434,6 +482,89 @@ export default function CloudPage() {
           )}
         </section>
       )}
+
+      {/* 管控策略 + 日报 */}
+      <section className="glass rounded-xl p-5">
+        <div className="flex items-center justify-between mb-3">
+          <div className="flex items-center gap-2">
+            <Settings2 className="w-4 h-4 text-sky-400" />
+            <h2 className="text-sm font-semibold text-dark-200">管控策略</h2>
+            <span className="text-[11px] text-dark-600">分级阈值 + 每日清单（不需要写权限）</span>
+          </div>
+        </div>
+
+        {policy ? (
+          <div className="flex flex-wrap items-end gap-3">
+            <label className="flex flex-col gap-1">
+              <span className="text-[11px] text-dark-500">提示（h）</span>
+              <input type="number" min={0} value={policy.warnHours}
+                onChange={(e) => void savePolicy({ ...policy, warnHours: Number(e.target.value) || 0 })}
+                className="w-20 px-2 py-1.5 rounded-lg bg-dark-800 border border-dark-700 text-sm text-dark-200 outline-none focus:border-sky-500/60" />
+            </label>
+            <label className="flex flex-col gap-1">
+              <span className="text-[11px] text-dark-500">需确认（h）</span>
+              <input type="number" min={0} value={policy.alertHours}
+                onChange={(e) => void savePolicy({ ...policy, alertHours: Number(e.target.value) || 0 })}
+                className="w-20 px-2 py-1.5 rounded-lg bg-dark-800 border border-dark-700 text-sm text-dark-200 outline-none focus:border-sky-500/60" />
+            </label>
+            <label className="flex flex-col gap-1">
+              <span className="text-[11px] text-dark-500">建议停（h）</span>
+              <input type="number" min={0} value={policy.criticalHours}
+                onChange={(e) => void savePolicy({ ...policy, criticalHours: Number(e.target.value) || 0 })}
+                className="w-20 px-2 py-1.5 rounded-lg bg-dark-800 border border-dark-700 text-sm text-dark-200 outline-none focus:border-sky-500/60" />
+            </label>
+            <label className="flex items-center gap-1.5 pb-2">
+              <input type="checkbox" checked={policy.onlyDsw}
+                onChange={(e) => void savePolicy({ ...policy, onlyDsw: e.target.checked })} />
+              <span className="text-[11px] text-dark-400">只统计 DSW</span>
+            </label>
+            <label className="flex items-center gap-1.5 pb-2">
+              <input type="checkbox" checked={policy.enabled}
+                onChange={(e) => void savePolicy({ ...policy, enabled: e.target.checked })} />
+              <span className="text-[11px] text-dark-400">启用</span>
+            </label>
+            <div className="flex-1" />
+            <button onClick={() => void genDigest()} disabled={digestLoading}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-500/20 border border-sky-500/40 text-xs text-sky-300 hover:bg-sky-500/30 disabled:opacity-50">
+              <FileText className="w-3.5 h-3.5" />
+              {digestLoading ? '生成中…' : '生成日报'}
+            </button>
+          </div>
+        ) : <p className="text-[11px] text-dark-500">加载策略中…</p>}
+
+        {digest && !digest.ok && (
+          <p className="mt-3 text-[11px] text-red-300">{digest.error || '生成失败'}</p>
+        )}
+
+        {digest?.ok && (
+          <div className="mt-3">
+            <div className="flex items-center justify-between mb-1.5">
+              <span className={`text-[11px] ${
+                digest.level === 'critical' ? 'text-red-300' : digest.level === 'alert' ? 'text-amber-300' : 'text-emerald-300'
+              }`}>{digest.title}</span>
+              <div className="flex items-center gap-2">
+                <input value={webhook} onChange={(e) => setWebhook(e.target.value)}
+                  placeholder="Webhook 地址（飞书/钉钉/企微，可选）"
+                  className="w-56 px-2 py-1 rounded border border-dark-700 bg-dark-800 text-[11px] text-dark-300 outline-none focus:border-sky-500/60" />
+                <button onClick={() => void pushDigest()} disabled={!webhook.trim()}
+                  className="px-2 py-1 rounded border border-dark-700 text-[11px] text-dark-400 hover:text-dark-200 disabled:opacity-40">
+                  <Send className="w-3 h-3 inline mr-1" />推送
+                </button>
+                <button onClick={() => void navigator.clipboard?.writeText(digest.markdown || '')}
+                  className="px-2 py-1 rounded border border-dark-700 text-[11px] text-dark-400 hover:text-dark-200">
+                  复制
+                </button>
+              </div>
+            </div>
+            {pushMsg && (
+              <p className={`text-[11px] mb-1 ${pushMsg.ok ? 'text-emerald-300' : 'text-red-300'}`}>{pushMsg.text}</p>
+            )}
+            <pre className="max-h-72 overflow-auto rounded-lg border border-dark-700/60 bg-dark-900/60 p-3 text-[11px] leading-relaxed text-dark-300 whitespace-pre-wrap break-words">
+{digest.markdown}
+            </pre>
+          </div>
+        )}
+      </section>
 
       {/* 浪费归因 */}
       <section className="glass rounded-xl p-5">
