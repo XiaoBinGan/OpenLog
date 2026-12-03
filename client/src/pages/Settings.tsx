@@ -114,12 +114,27 @@ export default function Settings() {
     const p = providers.find(x => x.id === pid);
     if (!p) return;
     setProvider(pid);
-    // Update baseUrl and first model
-    setSettings(prev => ({
-      ...prev,
-      openaiBaseUrl: p.baseUrl,
-      model: p.models[0] || prev.model,
-    }));
+    setSettings(prev => {
+      /**
+       * ⚠️ 不要无条件用预设值覆盖 baseUrl。
+       *
+       * 之前的写法是 `openaiBaseUrl: p.baseUrl` —— 于是用户手填的中转站地址
+       * （比如 https://relay.example.com/v1）只要点一下任意提供商按钮就没了，
+       * 再顺手一保存，配置就真丢了。实测踩过：点 Ollama 后 baseUrl 变成
+       * http://localhost:11434/v1、model 变成 qwen3.5:9b，中转站配置被冲掉。
+       *
+       * 规则：只有「当前为空」或「当前就是某个预设值」时才跟着切换 ——
+       * 也就是说，只在用户还没定制过地址的时候才帮他填预设。
+       */
+      const isPreset = providers.some((x) => x.baseUrl && x.baseUrl === prev.openaiBaseUrl);
+      const shouldAdoptPreset = !prev.openaiBaseUrl || isPreset;
+      return {
+        ...prev,
+        openaiBaseUrl: shouldAdoptPreset ? p.baseUrl : prev.openaiBaseUrl,
+        // 模型同理：自定义地址下不动用户的模型名
+        model: shouldAdoptPreset ? (p.models[0] || prev.model) : prev.model,
+      };
+    });
     setCustomModel('');
     setSaved(false);
   }, []);
