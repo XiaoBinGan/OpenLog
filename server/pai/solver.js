@@ -17,7 +17,15 @@
 /** 浮点容差：内存用 TiB 换算进 MiB 后会有小数误差 */
 const EPS = 1e-6;
 
-/** 把节点空闲量算出来（含可释放实例的贡献） */
+/**
+ * 把节点空闲量算出来（含可释放实例的贡献）。
+ *
+ * ⚠️ 必须夹到节点的**物理上限**（totalCards / totalCpu / totalMemGiB）：
+ * 如果调用方传入的「实例所在节点」与节点总量矛盾（比如把一个跨 2 机的 32 卡任务
+ * 挂到 16 卡节点上），直接相加会得出「16 卡节点能放下 32 卡」这种结论 ——
+ * 物理上不可能，但数字上成立。夹上限让求解器**不相信矛盾输入**，
+ * 宁可判「排队」也不给出会失败的方案。
+ */
 function nodeCapacity(node, releaseSet) {
   let freeCards = Number(node.freeCards) || 0;
   let freeCpu = Number(node.freeCpu) || 0;
@@ -27,6 +35,12 @@ function nodeCapacity(node, releaseSet) {
     freeCpu += Number(inst.cpuCores) || 0;
     freeMem += Number(inst.memGiB) || 0;
   }
+  const capCards = Number(node.totalCards);
+  const capCpu = Number(node.totalCpu);
+  const capMem = Number(node.totalMemGiB);
+  if (Number.isFinite(capCards) && capCards > 0) freeCards = Math.min(freeCards, capCards);
+  if (Number.isFinite(capCpu) && capCpu > 0) freeCpu = Math.min(freeCpu, capCpu);
+  if (Number.isFinite(capMem) && capMem > 0) freeMem = Math.min(freeMem, capMem);
   return { freeCards, freeCpu, freeMem };
 }
 

@@ -223,7 +223,19 @@ export function parseConsoleText(text) {
  * 「可释放」判定：实例的卡数 > 0 且（调用方给了 idleMinutes，或没有给但状态是运行中）。
  * 真正的闲置判定靠利用率数据；这里只做形状转换，不臆断谁该释放。
  */
-export function toSolverInput({ nodes = [], instances = [], idleByInstance = {} } = {}) {
+export function toSolverInput({
+  nodes = [], instances = [], idleByInstance = {},
+  minIdleMinutes = 120,
+  // 只有这些类型才可能被建议释放。
+  //
+  // 为什么默认只有 DSW：DLC 是**正在进行的训练任务**，它的「全零分钟」往往来自
+  // 数据加载、checkpoint 落盘、评估阶段 —— 那是训练的正常停顿，不是浪费。
+  // 停掉一个跑着的 SFT/DLC 会直接丢弃训练进度，那不是治理，是事故。
+  // 训练任务的低效属于「效率优化」，属于另一条链路（应用日志 + 训练指标），
+  // 不能用「利用率低」直接推导「可以停」。
+  releasableTypes = ['DSW'],
+} = {}) {
+  const typeSet = new Set((releasableTypes || []).map((t) => String(t).toUpperCase()));
   return {
     nodes: nodes.map((n) => ({
       node: n.node,
@@ -231,17 +243,34 @@ export function toSolverInput({ nodes = [], instances = [], idleByInstance = {} 
       freeCards: Math.max(0, (n.gpuAvailable ?? n.gpuTotal ?? 0) - (n.gpuUsed ?? 0)),
       freeCpu: Math.max(0, (n.cpuTotal ?? 0) - (n.cpuUsed ?? 0)),
       freeMemGiB: Math.max(0, (n.memTotalGiB ?? 0) - (n.memUsedGiB ?? 0)),
+      // 物理上限：给求解器夹住「释放后不可能超过节点总量」
+      totalCards: Number(n.gpuTotal) || 0,
+      totalCpu: Number(n.cpuTotal) || 0,
+      totalMemGiB: Number(n.memTotalGiB) || 0,
     })),
+    // ⚠️ 只有「真的闲置」的实例才算可释放候选。
+    //
+    // 这条过滤是硬要求：求解器的输出会被当成「停掉它就腾出卡」的建议，
+    // 如果把 idleMinutes=0（正在训练）的实例也放进去，它就敢建议停一个
+    // 跑着 Qwen SFT 的任务 —— 那不是优化，是事故。
+    //
+    // 阈值默认 120 分钟：交互式环境里「人在想问题」通常不超过两小时。
     releasable: instances
       .filter((i) => Number(i.cards) > 0)
+      .filter((i) => {
+        const t = String(i.type || '').toUpperCase();
+        // 类型缺失时保守处理：不当作可释放候选（宁可少建议，不可误停）
+        return t !== '' && typeSet.has(t);
+      })
       .map((i) => ({
         instanceId: i.instanceId,
         node: idleByInstance[i.instanceId]?.node || i.node || '',
         cards: Number(i.cards) || 0,
         cpuCores: Number(i.cpuCores) || 0,
         memGiB: Number(i.memGiB) || 0,
-        idleMinutes: Number(idleByInstance[i.instanceId]?.idleMinutes) || 0,
-      })),
+        idleMinutes: Number(idleByInstance[i.instanceId]?.idleMinutes ?? i.idleMinutes) || 0,
+      }))
+      .filter((i) => i.idleMinutes >= minIdleMinutes),
   };
 }
 

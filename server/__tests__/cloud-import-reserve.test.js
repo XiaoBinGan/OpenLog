@@ -234,3 +234,48 @@ ${GENERAL_TEXT}`;
     expect(l20.memTotalGiB).toBe(1024);
   });
 });
+
+describe('演示模式（OPENLOG_DEMO=1）', () => {
+  const prev = process.env.OPENLOG_DEMO;
+
+  beforeEach(() => { process.env.OPENLOG_DEMO = '1'; });
+  afterEach(() => {
+    if (prev === undefined) delete process.env.OPENLOG_DEMO;
+    else process.env.OPENLOG_DEMO = prev;
+  });
+
+  it('state 直接返回演示集群快照，并带 demo 标记', async () => {
+    const r = await fetch(`${base}/api/cloud/aliyun/state`).then((x) => x.json());
+    expect(r.available).toBe(true);
+    expect(r.demo).toBe(true);
+    expect(r.nodes).toHaveLength(6);
+    expect(r.instances).toHaveLength(18);
+    expect(r.quotas).toHaveLength(4);
+  });
+
+  it('预检走同一条求解器路径：8 卡任务被判为「可出队」，且给出要释放的实例', async () => {
+    const r = await post('/api/cloud/aliyun/reserve', { needCards: 8, needCpu: 80, needMemGiB: 800 });
+    expect(r.status).toBe(200);
+    expect(r.body.ok).toBe(true);
+    expect(r.body.release.length).toBeGreaterThan(0);
+    expect(r.body.reasons[0]).toContain('节点');
+  });
+
+  it('32 卡任务在演示数据下仍排队（单节点凑不出 16）', async () => {
+    const r = await post('/api/cloud/aliyun/reserve', { needCards: 32, needCpu: 320, needMemGiB: 3600 });
+    expect(r.body.ok).toBe(false);
+    expect(r.body.shortfall).toBeTruthy();
+  });
+
+  it('演示模式下导入被禁用（409 DEMO_DISABLED）', async () => {
+    const r = await post('/api/cloud/aliyun/import', { text: 'anything' });
+    expect(r.status).toBe(409);
+    expect(r.body.demo).toBe(true);
+  });
+
+  it('演示数据是确定性的（两次调用完全一致）', async () => {
+    const a = await fetch(`${base}/api/cloud/aliyun/state`).then((x) => x.json());
+    const b = await fetch(`${base}/api/cloud/aliyun/state`).then((x) => x.json());
+    expect(JSON.stringify(a)).toBe(JSON.stringify(b));
+  });
+});

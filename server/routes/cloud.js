@@ -18,6 +18,8 @@ import { listInstances, getIdleInstanceCuller } from '../pai/client.js';
 import { summarizeProtection } from '../pai/audit.js';
 import { parseConsoleText, parseQuotaCards, toSolverInput } from '../pai/parse-console.js';
 import { solveQueue, summarizeWaste } from '../pai/solver.js';
+import { isDemoMode, DEMO_DISABLED, demoJson } from '../demo/mode.js';
+import { demoPaiState } from '../demo/fixtures-pai.js';
 
 // 只读约束：本路由只用 listInstances / getIdleInstanceCuller 两个封装，
 // 它们内部固定 Action=ListInstances / GetIdleInstanceCuller —— 没有 Stop/Delete 的入口。
@@ -162,6 +164,9 @@ export default function createCloudRouter({ ensureSettings, saveSettings }) {
   const stateFile = path.join(dataDir, 'pai-last-import.json');
 
   function readImportState() {
+    // 演示模式：不读盘、不联网，直接给一份「刚采集到」的集群快照。
+    // 形状与真实导入完全一致，所以求解器/预检走的是同一条代码路径。
+    if (isDemoMode()) return demoPaiState();
     try {
       const raw = fs.readFileSync(stateFile, 'utf8');
       const parsed = JSON.parse(raw);
@@ -189,6 +194,7 @@ export default function createCloudRouter({ ensureSettings, saveSettings }) {
 
   // ── 导入控制台文本 ──
   router.post('/api/cloud/aliyun/import', (req, res) => {
+    if (isDemoMode()) return res.status(409).json(DEMO_DISABLED);
     const text = String(req.body?.text || '');
     if (text.trim() === '') {
       return res.status(400).json({
@@ -242,7 +248,8 @@ export default function createCloudRouter({ ensureSettings, saveSettings }) {
   router.get('/api/cloud/aliyun/state', (req, res) => {
     const state = readImportState();
     if (!state) return res.json({ available: false, reason: '还没有导入过控制台数据' });
-    res.json({ available: true, ...state });
+    const body = { available: true, ...state };
+    res.json(isDemoMode() ? demoJson(body) : body);
   });
 
   // ── 资源预检：CI 提交前问一句「现在能提吗」──
@@ -288,14 +295,15 @@ export default function createCloudRouter({ ensureSettings, saveSettings }) {
     const waiting = Array.isArray(req.body?.waiting) ? req.body.waiting : [];
     const queuePosition = verdict?.canRun ? 0 : waiting.length + 1;
 
-    res.json({
+    const payload = {
       ok: Boolean(verdict?.canRun),
       task,
       dataAge: state.at,
       ...(verdict?.canRun
         ? { node: verdict.node, release: verdict.release, releasedCards: verdict.releasedCards, reasons: verdict.reasons }
         : { queuePosition, shortfall: verdict?.shortfall, reasons: verdict?.reasons }),
-    });
+    };
+    res.json(isDemoMode() ? demoJson(payload) : payload);
   });
 
   // ── 浪费估算：闲置卡数 × 单价 ──

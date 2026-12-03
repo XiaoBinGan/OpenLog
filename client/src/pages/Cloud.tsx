@@ -1,90 +1,138 @@
 /**
- * 云服务页 —— 接入公有云（目前只有阿里云 PAI）的算力观测与治理。
+ * 云服务页 —— 公有云算力治理（阿里云 PAI）。
  *
  * 为什么单独一个模块而不是塞进 K8s 页：
- *   K8s 页的数据源是 kubeconfig（你能 kubectl 的集群）；云服务是**托管服务**，
+ *   K8s 的数据源是 kubeconfig（你能 kubectl 的集群）；云服务是**托管服务**，
  *   账号下没有 kubeconfig，只能走云厂商 OpenAPI + 监控指标。两者的鉴权、
  *   失败模式、可执行动作都不同（K8s 改对象，云上停实例），混在一起会互相拖累。
  *
- * 页面结构（先骨架，数据接上后填）：
- *   ① 账号区：云账号列表（阿里云 PAI），新增/测试/删除
- *   ② 水位区：配额级 GPU 调度量 / 总量、CPU、内存（对应 PAI 控制台「资源观测」）
- *   ③ 浪费区：空转卡清单（调度量 − 算力使用）与闲置保护状态
- *   ④ 实例区：DSW/DLC 实例表（卡数、利用率、是否配了闲置自动停止）
+ * 页面结构：
+ *   ① 配额水位   各配额的 GPU / CPU / 内存（对应控制台「资源配额」下拉）
+ *   ② 节点表     每台节点的卡用量、任务数、空闲卡
+ *   ③ 实例表     每个实例占几卡、闲置多久、是否可释放
+ *   ④ 资源预检   输入任务需求 → 立刻回答「能提吗 / 缺多少 / 停谁」
  *
- * 数据源约定：
- *   GET  /api/cloud/accounts                     账号列表（密钥打码）
- *   POST /api/cloud/accounts                     新增/更新
- *   POST /api/cloud/accounts/:id/test            连通性测试（只读调用一次）
- *   DELETE /api/cloud/accounts/:id               删除
- *   GET  /api/cloud/aliyun/quota?account=        配额水位
- *   GET  /api/cloud/aliyun/instances?account=    DSW/DLC 实例 + 保护审计
+ * 数据来源（三条，优先级从高到低）：
+ *   · OPENLOG_DEMO=1      → /api/cloud/aliyun/state 返回内置演示数据
+ *   · 手动导入控制台文本   → POST /api/cloud/aliyun/import
+ *   · 配置了云账号        → 走 PAI OpenAPI 自动采集（等权限）
  */
-import { useCallback, useEffect, useState } from 'react';
-import { AlertTriangle, Cloud, Plug, RefreshCw } from 'lucide-react';
-import { apiFetch, apiJson } from '../api/client';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Cloud, Plug, RefreshCw, Send, TrendingDown } from 'lucide-react';
+import { apiFetch } from '../api/client';
 
-interface CloudAccount {
-  id: string;
-  provider: 'aliyun';
-  name: string;
-  regionId: string;
-  accessKeyId?: string;   // 打码返回
-  enabled?: boolean;
+interface QuotaRow {
+  quotaName: string; quotaId: string;
+  gpuUsed: number; gpuTotal: number;
+  cpuUsed: number | null; cpuTotal: number | null;
+  memUsedGiB: number | null; memTotalGiB: number | null;
+}
+interface NodeRow {
+  node: string; gpuType: string;
+  gpuUsed: number; gpuAvailable: number; gpuTotal: number;
+  cpuUsed: number | null; cpuTotal: number | null;
+  memUsedGiB: number | null; memTotalGiB: number | null;
+  tasks: number | null; instances: number | null;
+}
+interface InstanceRow {
+  instanceId: string; type: string; name: string;
+  status: string; cards: number; cpuCores: number; memGiB: number;
+  idleMinutes?: number; node?: string; quotaId?: string;
+}
+interface ClusterState {
+  available: boolean;
+  demo?: boolean;
+  at?: string;
+  quotas?: QuotaRow[];
+  nodes?: NodeRow[];
+  instances?: InstanceRow[];
+  warnings?: string[];
+  reason?: string;
+}
+interface ReserveResult {
+  ok: boolean;
+  node?: string;
+  release?: string[];
+  releasedCards?: number;
+  queuePosition?: number;
+  shortfall?: string;
+  reasons?: string[];
+  precision?: string;
+  totalFreeCards?: number;
+  note?: string;
 }
 
-interface QuotaSnapshot {
-  gpu: { allocated: number; total: number; utilizationPercent?: number | null };
-  cpu?: { allocated: number; total: number; percent?: number | null };
-  memory?: { allocatedGiB: number; totalGiB: number; percent?: number | null };
-  capturedAt?: string;
+/** 闲置分级：0 表示「在算」，只有 DSW 闲置到一定时长才建议释放 */
+function idleLevel(minutes?: number): { label: string; cls: string } | null {
+  const m = Number(minutes) || 0;
+  if (m <= 0) return null;
+  if (m >= 1440) return { label: '全天未使用', cls: 'bg-red-500/20 text-red-300 border-red-500/40' };
+  if (m >= 120) return { label: `闲置 ${Math.round(m / 60)}h`, cls: 'bg-amber-500/20 text-amber-300 border-amber-500/40' };
+  return { label: `闲置 ${m}m`, cls: 'bg-dark-700 text-dark-400 border-dark-600' };
 }
+
+const fmtGiB = (v: number | null | undefined) => {
+  if (v == null) return '—';
+  return v >= 1024 ? `${(v / 1024).toFixed(2)} TiB` : `${Math.round(v)} GiB`;
+};
 
 export default function CloudPage() {
-  const [accounts, setAccounts] = useState<CloudAccount[]>([]);
-  const [selected, setSelected] = useState<string>('');
-  const [quota, setQuota] = useState<QuotaSnapshot | null>(null);
+  const [state, setState] = useState<ClusterState | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string>('');
-  const [notice, setNotice] = useState<string>('');
+  const [error, setError] = useState('');
+  const [need, setNeed] = useState({ cards: 8, cpu: 80, mem: 800 });
+  const [result, setResult] = useState<ReserveResult | null>(null);
+  const [checking, setChecking] = useState(false);
 
-  const loadAccounts = useCallback(async () => {
+  const load = useCallback(async () => {
     setLoading(true);
     setError('');
     try {
-      const data = await apiFetch<{ accounts?: CloudAccount[] }>('/api/cloud/accounts');
-      const list = data?.accounts || [];
-      setAccounts(list);
-      setSelected((prev) => prev || list[0]?.id || '');
+      const data = await apiFetch<ClusterState>('/api/cloud/aliyun/state');
+      setState(data);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+      setState(null);
     } finally {
       setLoading(false);
     }
   }, []);
 
-  useEffect(() => { void loadAccounts(); }, [loadAccounts]);
+  useEffect(() => { void load(); }, [load]);
 
-  const loadQuota = useCallback(async () => {
-    if (!selected) return;
+  // 包 useMemo：这三个派生数组进到下面的 useMemo 依赖里，
+  // 每次都新建引用会让依赖永不相等（exhaustive-deps 警告的根因）。
+  const quotas = useMemo(() => state?.quotas || [], [state]);
+  const nodes = useMemo(() => state?.nodes || [], [state]);
+  const instances = useMemo(() => state?.instances || [], [state]);
+
+  /** 全天未使用的实例（浪费的主犯） */
+  const fullyIdle = useMemo(
+    () => instances.filter((i) => (Number(i.idleMinutes) || 0) >= 1440 && Number(i.cards) > 0),
+    [instances],
+  );
+  const fullyIdleCards = fullyIdle.reduce((s, i) => s + (Number(i.cards) || 0), 0);
+
+  const totalFreeCards = useMemo(() => {
+    const fromNodes = nodes.reduce((s, n) => s + Math.max(0, (n.gpuAvailable ?? n.gpuTotal ?? 0) - (n.gpuUsed ?? 0)), 0);
+    const fromQuotas = quotas.reduce((s, q) => s + Math.max(0, (q.gpuTotal || 0) - (q.gpuUsed || 0)), 0);
+    return nodes.length > 0 ? fromNodes : fromQuotas;
+  }, [nodes, quotas]);
+
+  const runCheck = async () => {
+    setChecking(true);
     setError('');
     try {
-      const data = await apiFetch<QuotaSnapshot>(`/api/cloud/aliyun/quota?account=${encodeURIComponent(selected)}`);
-      setQuota(data);
-    } catch (err) {
-      setQuota(null);
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  }, [selected]);
-
-  const testAccount = async (id: string) => {
-    setNotice('');
-    setError('');
-    try {
-      const r = await apiJson<{ ok: boolean; message?: string }>(`/api/cloud/accounts/${id}/test`, 'POST');
-      setNotice(r?.message || (r?.ok ? '连通正常' : '连通失败'));
+      const r = await apiFetch<ReserveResult>('/api/cloud/aliyun/reserve', {
+        method: 'POST',
+        body: JSON.stringify({ needCards: need.cards, needCpu: need.cpu, needMemGiB: need.mem }),
+      });
+      setResult(r);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+      setResult(null);
+    } finally {
+      setChecking(false);
     }
   };
 
@@ -99,17 +147,24 @@ export default function CloudPage() {
           <div>
             <h1 className="text-xl font-bold text-dark-100">云服务</h1>
             <p className="text-xs text-dark-500">
-              接入公有云算力（阿里云 PAI）：配额水位 · 空转卡识别 · 闲置保护审计
+              阿里云 PAI 算力治理 · 配额水位 · 空转识别 · 资源预检
             </p>
           </div>
         </div>
-        <button
-          onClick={() => { void loadAccounts(); void loadQuota(); }}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs text-dark-400 hover:bg-dark-800 border border-dark-700"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-          刷新
-        </button>
+        <div className="flex items-center gap-2">
+          {state?.at && (
+            <span className="text-[11px] text-dark-600">
+              数据时间 {new Date(state.at).toLocaleString('zh-CN')}
+            </span>
+          )}
+          <button
+            onClick={() => void load()}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs text-dark-400 hover:bg-dark-800 border border-dark-700"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            刷新
+          </button>
+        </div>
       </div>
 
       {error && (
@@ -117,112 +172,240 @@ export default function CloudPage() {
           {error}
         </div>
       )}
-      {notice && (
-        <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300">
-          {notice}
-        </div>
+
+      {/* 没有数据时的引导 */}
+      {!loading && (!state || !state.available) && (
+        <section className="glass rounded-xl p-5">
+          <div className="rounded-lg border border-dark-700/60 bg-dark-800/40 px-4 py-6 text-center">
+            <Plug className="w-6 h-6 mx-auto text-dark-600 mb-2" />
+            <p className="text-sm text-dark-300">还没有集群数据</p>
+            <p className="text-xs text-dark-500 mt-1.5 max-w-lg mx-auto leading-relaxed">
+              两条路：① 配置只读 AccessKey 自动采集；② 直接粘贴 PAI 控制台的配额/节点表格。
+              第二条不需要任何权限。
+            </p>
+          </div>
+        </section>
       )}
 
-      {/* ① 账号区 */}
-      <section className="glass rounded-xl p-5">
-        <div className="flex items-center justify-between mb-3">
-          <h2 className="text-sm font-semibold text-dark-200">云账号</h2>
-          <span className="text-[11px] text-dark-600">只读凭证（PAI 读 + 云监控读）</span>
-        </div>
-
-        {accounts.length === 0 && !loading ? (
-          <div className="rounded-lg border border-dark-700/60 bg-dark-800/40 px-4 py-5 text-center">
-            <Plug className="w-6 h-6 mx-auto text-dark-600 mb-2" />
-            <p className="text-sm text-dark-300">还没有接入云账号</p>
-            <p className="text-xs text-dark-500 mt-1.5 max-w-md mx-auto leading-relaxed">
-              需要一个阿里云 <b>RAM 用户</b>的只读 AccessKey
-              （<code className="text-dark-400">AliyunPAIReadOnlyAccess</code> +
-              <code className="text-dark-400">AliyunCloudMonitorReadOnlyAccess</code>）。
-              AccessKey 只用于调用 OpenAPI，不会写进任何日志。
-            </p>
-            <p className="text-[11px] text-dark-600 mt-2">
-              暂不支持 RAM 角色 / STS —— 角色无法创建长期 AccessKey，需要管理员分配 RAM 用户。
-            </p>
-          </div>
-        ) : (
-          <div className="space-y-2">
-            {accounts.map((acc) => (
-              <div
-                key={acc.id}
-                className={`flex items-center justify-between rounded-lg border px-3 py-2 ${
-                  selected === acc.id ? 'border-sky-500/40 bg-sky-500/5' : 'border-dark-700/60 bg-dark-800/40'
-                }`}
-              >
-                <button onClick={() => setSelected(acc.id)} className="text-left min-w-0">
-                  <p className="text-sm text-dark-200">{acc.name}</p>
-                  <p className="text-[11px] text-dark-500 font-mono">
-                    {acc.provider} · {acc.regionId} · {acc.accessKeyId || '***'}
-                  </p>
-                </button>
-                <button
-                  onClick={() => void testAccount(acc.id)}
-                  className="text-xs px-2 py-1 rounded border border-dark-700 text-dark-400 hover:text-dark-200"
-                >
-                  测试
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
-
-      {/* ② 水位区 */}
-      {selected && (
+      {/* ① 配额水位 */}
+      {quotas.length > 0 && (
         <section className="glass rounded-xl p-5">
           <div className="flex items-center justify-between mb-3">
             <h2 className="text-sm font-semibold text-dark-200">配额水位</h2>
+            <span className="text-[11px] text-dark-600">共 {totalFreeCards} 张卡空闲</span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+            {quotas.map((q) => {
+              const pct = q.gpuTotal > 0 ? Math.round((q.gpuUsed / q.gpuTotal) * 100) : 0;
+              return (
+                <div key={q.quotaId || q.quotaName} className="rounded-lg border border-dark-700/60 bg-dark-800/40 px-3 py-2.5">
+                  <p className="text-[11px] text-dark-500 truncate" title={q.quotaName}>{q.quotaName}</p>
+                  <p className="text-lg font-mono text-dark-100 mt-0.5">
+                    {q.gpuUsed}<span className="text-dark-500 text-sm"> / {q.gpuTotal}</span>
+                  </p>
+                  {q.gpuTotal > 0 && (
+                    <div className="mt-1.5 h-1.5 rounded-full bg-dark-700 overflow-hidden">
+                      <div
+                        className={`h-full rounded-full ${pct >= 90 ? 'bg-red-500' : pct >= 70 ? 'bg-amber-500' : 'bg-emerald-500'}`}
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                  )}
+                  <p className="text-[11px] text-dark-500 mt-1.5">
+                    CPU {q.cpuUsed ?? '—'}/{q.cpuTotal ?? '—'} · 内存 {fmtGiB(q.memUsedGiB)}/{fmtGiB(q.memTotalGiB)}
+                  </p>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* 空转汇总 */}
+      {fullyIdle.length > 0 && (
+        <section className="glass rounded-xl p-5 border border-red-500/20">
+          <div className="flex items-start gap-3">
+            <TrendingDown className="w-5 h-5 text-red-400 flex-shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <h2 className="text-sm font-semibold text-dark-200">
+                {fullyIdleCards} 张卡全天未使用
+                <span className="ml-2 text-xs font-normal text-dark-500">由 {fullyIdle.length} 个实例占用</span>
+              </h2>
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {fullyIdle.map((i) => (
+                  <span key={i.instanceId} className="text-[11px] px-2 py-0.5 rounded border border-red-500/40 bg-red-500/10 text-red-300 font-mono">
+                    {i.name || i.instanceId} · {i.cards}卡
+                  </span>
+                ))}
+              </div>
+              <p className="text-[11px] text-dark-500 mt-2">
+                这些实例 24 小时内每个分钟样本的 GPU 利用率都是 0% —— 占着卡但一次都没算。
+              </p>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* ② 节点表 */}
+      {nodes.length > 0 && (
+        <section className="glass rounded-xl p-5">
+          <h2 className="text-sm font-semibold text-dark-200 mb-3">节点（{nodes.length} 台）</h2>
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="text-dark-500 border-b border-dark-700/60">
+                  <th className="text-left py-2 pr-3 font-normal">节点</th>
+                  <th className="text-left py-2 pr-3 font-normal">卡型</th>
+                  <th className="text-right py-2 pr-3 font-normal">GPU 用量</th>
+                  <th className="text-right py-2 pr-3 font-normal">空闲</th>
+                  <th className="text-right py-2 pr-3 font-normal">CPU</th>
+                  <th className="text-right py-2 pr-3 font-normal">内存</th>
+                  <th className="text-right py-2 font-normal">任务</th>
+                </tr>
+              </thead>
+              <tbody>
+                {nodes.map((n) => {
+                  const free = Math.max(0, (n.gpuAvailable ?? n.gpuTotal ?? 0) - (n.gpuUsed ?? 0));
+                  const pct = n.gpuTotal > 0 ? Math.round((n.gpuUsed / n.gpuTotal) * 100) : 0;
+                  return (
+                    <tr key={n.node} className="border-b border-dark-800/60 last:border-0">
+                      <td className="py-2 pr-3 font-mono text-dark-300 truncate max-w-[260px]" title={n.node}>
+                        {n.node.replace(/^lingj[a-z0-9]+-/, '…-')}
+                      </td>
+                      <td className="py-2 pr-3 text-dark-400">{n.gpuType || '—'}</td>
+                      <td className="py-2 pr-3 text-right">
+                        <span className="font-mono text-dark-200">{n.gpuUsed}/{n.gpuTotal}</span>
+                        <div className="mt-1 h-1 rounded-full bg-dark-700 overflow-hidden">
+                          <div className={`h-full ${pct >= 95 ? 'bg-red-500' : pct >= 70 ? 'bg-amber-500' : 'bg-emerald-500'}`} style={{ width: `${pct}%` }} />
+                        </div>
+                      </td>
+                      <td className={`py-2 pr-3 text-right font-mono ${free > 0 ? 'text-emerald-400' : 'text-dark-600'}`}>{free}</td>
+                      <td className="py-2 pr-3 text-right font-mono text-dark-400">
+                        {n.cpuUsed ?? '—'}/{n.cpuTotal ?? '—'}
+                      </td>
+                      <td className="py-2 pr-3 text-right font-mono text-dark-400">
+                        {fmtGiB(n.memUsedGiB)}/{fmtGiB(n.memTotalGiB)}
+                      </td>
+                      <td className="py-2 text-right text-dark-400">{n.tasks ?? '—'}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {/* ④ 资源预检 */}
+      {state?.available && (
+        <section className="glass rounded-xl p-5">
+          <div className="flex items-center gap-2 mb-3">
+            <Send className="w-4 h-4 text-sky-400" />
+            <h2 className="text-sm font-semibold text-dark-200">资源预检</h2>
+            <span className="text-[11px] text-dark-600">提训练任务前先问一句：现在放得下吗</span>
+          </div>
+          <div className="flex flex-wrap items-end gap-3">
+            {[
+              { k: 'cards' as const, label: 'GPU 卡数', unit: '卡' },
+              { k: 'cpu' as const, label: 'vCPU', unit: '核' },
+              { k: 'mem' as const, label: '内存', unit: 'GiB' },
+            ].map((f) => (
+              <label key={f.k} className="flex flex-col gap-1">
+                <span className="text-[11px] text-dark-500">{f.label}</span>
+                <input
+                  type="number"
+                  value={need[f.k]}
+                  min={0}
+                  onChange={(e) => setNeed((p) => ({ ...p, [f.k]: Number(e.target.value) || 0 }))}
+                  className="w-28 px-2 py-1.5 rounded-lg bg-dark-800 border border-dark-700 text-sm text-dark-200 focus:border-sky-500/60 outline-none"
+                />
+              </label>
+            ))}
             <button
-              onClick={() => void loadQuota()}
-              className="text-xs px-2 py-1 rounded border border-dark-700 text-dark-400 hover:text-dark-200"
+              onClick={() => void runCheck()}
+              disabled={checking}
+              className="px-4 py-1.5 rounded-lg bg-sky-500/20 border border-sky-500/40 text-sky-300 text-xs hover:bg-sky-500/30 disabled:opacity-50"
             >
-              拉取
+              {checking ? '检查中…' : '检查能否提交'}
             </button>
           </div>
-          {quota ? (
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              {[
-                { label: 'GPU 卡数', used: quota.gpu?.allocated, total: quota.gpu?.total, extra: quota.gpu?.utilizationPercent },
-                { label: 'CPU 核数', used: quota.cpu?.allocated, total: quota.cpu?.total, extra: quota.cpu?.percent },
-                { label: '内存 (GiB)', used: quota.memory?.allocatedGiB, total: quota.memory?.totalGiB, extra: quota.memory?.percent },
-              ].map((item) => (
-                <div key={item.label} className="rounded-lg border border-dark-700/60 bg-dark-800/40 px-3 py-2.5">
-                  <p className="text-[11px] text-dark-500">{item.label}</p>
-                  <p className="text-lg font-mono text-dark-100 mt-0.5">
-                    {item.used ?? '—'}
-                    <span className="text-dark-500 text-sm"> / {item.total ?? '—'}</span>
-                  </p>
-                  {item.extra != null && (
-                    <p className="text-[11px] text-dark-500 mt-0.5">使用率 {item.extra}%</p>
-                  )}
-                </div>
+
+          {result && (
+            <div className={`mt-4 rounded-lg border px-3 py-3 ${
+              result.ok ? 'border-emerald-500/30 bg-emerald-500/10' : 'border-amber-500/30 bg-amber-500/10'
+            }`}>
+              <p className={`text-sm font-medium ${result.ok ? 'text-emerald-300' : 'text-amber-300'}`}>
+                {result.ok ? '✅ 现在可以提交' : '⏳ 需要排队'}
+              </p>
+              {(result.reasons || []).map((r, i) => (
+                <p key={i} className="text-[11px] text-dark-400 mt-1 font-mono break-words">{r}</p>
               ))}
+              {result.shortfall && (
+                <p className="text-[11px] text-amber-300 mt-1">缺口：{result.shortfall}</p>
+              )}
+              {result.note && <p className="text-[11px] text-dark-500 mt-1">{result.note}</p>}
             </div>
-          ) : (
-            <p className="text-xs text-dark-500">点「拉取」读取配额水位（需要可用凭证）</p>
           )}
         </section>
       )}
 
-      {/* ③④ 占位：浪费与实例 */}
-      <section className="glass rounded-xl p-5">
-        <div className="flex items-start gap-2.5">
-          <AlertTriangle className="w-4 h-4 text-amber-400 flex-shrink-0 mt-0.5" />
-          <div>
-            <h2 className="text-sm font-semibold text-dark-200">空转卡与闲置保护</h2>
-            <p className="text-xs text-dark-500 mt-1 leading-relaxed max-w-2xl">
-              这一块要等凭证接上后才有数据：对比「GPU 调度量」与「GPU 算力使用率」，
-              得出已分配但没在计算的卡；再读每个 DSW 实例的闲置自动停止配置
-              （<code className="text-dark-400">IdleInstanceCuller</code>），
-              找出「闲置却没人保护」的那些 —— 那才是浪费持续一整天的根因。
-            </p>
+      {/* ③ 实例表 */}
+      {instances.length > 0 && (
+        <section className="glass rounded-xl p-5">
+          <div className="flex items-center justify-between mb-3">
+            <h2 className="text-sm font-semibold text-dark-200">实例（{instances.length} 个）</h2>
+            <span className="text-[11px] text-dark-600">
+              只有 DSW 且闲置 ≥ 2h 才会被建议释放（DLC 是训练中的任务，不算浪费）
+            </span>
           </div>
-        </div>
-      </section>
+          <div className="overflow-x-auto max-h-[520px] overflow-y-auto">
+            <table className="w-full text-xs">
+              <thead className="sticky top-0 bg-dark-900/95 backdrop-blur">
+                <tr className="text-dark-500 border-b border-dark-700/60">
+                  <th className="text-left py-2 pr-3 font-normal">实例</th>
+                  <th className="text-left py-2 pr-3 font-normal">类型</th>
+                  <th className="text-right py-2 pr-3 font-normal">卡</th>
+                  <th className="text-right py-2 pr-3 font-normal">CPU</th>
+                  <th className="text-right py-2 pr-3 font-normal">内存</th>
+                  <th className="text-left py-2 font-normal">状态</th>
+                </tr>
+              </thead>
+              <tbody>
+                {[...instances]
+                  .sort((a, b) => (Number(b.idleMinutes) || 0) - (Number(a.idleMinutes) || 0))
+                  .map((i) => {
+                    const lv = idleLevel(i.idleMinutes);
+                    return (
+                      <tr key={i.instanceId} className="border-b border-dark-800/60 last:border-0 hover:bg-dark-800/30">
+                        <td className="py-2 pr-3">
+                          <p className="text-dark-300 truncate max-w-[220px]" title={`${i.name} · ${i.instanceId}`}>
+                            {i.name || i.instanceId}
+                          </p>
+                          <p className="text-[10px] text-dark-600 font-mono">{i.instanceId}</p>
+                        </td>
+                        <td className="py-2 pr-3">
+                          <span className={`px-1.5 py-0.5 rounded text-[10px] ${
+                            i.type === 'DLC' ? 'bg-purple-500/20 text-purple-300' : 'bg-sky-500/20 text-sky-300'
+                          }`}>{i.type}</span>
+                        </td>
+                        <td className="py-2 pr-3 text-right font-mono text-dark-300">{i.cards}</td>
+                        <td className="py-2 pr-3 text-right font-mono text-dark-500">{i.cpuCores}</td>
+                        <td className="py-2 pr-3 text-right font-mono text-dark-500">{fmtGiB(i.memGiB)}</td>
+                        <td className="py-2">
+                          {lv ? (
+                            <span className={`px-1.5 py-0.5 rounded border text-[10px] ${lv.cls}`}>{lv.label}</span>
+                          ) : (
+                            <span className="text-[10px] text-dark-600">在算</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
     </div>
   );
 }
