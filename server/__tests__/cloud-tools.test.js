@@ -45,9 +45,11 @@ describe('云服务工具注册完整性', () => {
     }
   });
 
-  it('描述里明确「不是 K8s」，避免模型拿 k8s 工具去查云服务', () => {
+  it('描述里明确与 remote_servers 无关，避免模型拿 SSH 主机回答云服务问题', () => {
     const src = read('server/routes/chat.js');
-    expect(src).toContain('不是 K8s');
+    // 这次事故的直接原因：用户说「云服务」，模型选了 remote_servers（SSH 主机连接状态）
+    expect(src).toContain('这与 remote_servers 完全无关');
+    expect(src).toContain('不要用 remote_servers / k8s_clusters 回答云服务问题');
   });
 
   it('idle 工具的描述里写明了耗时（约 4 秒），提示模型优先用 status', () => {
@@ -95,5 +97,33 @@ describe('文本协议解析：一次多个 TOOL_CALL', () => {
     const src = read('server/routes/chat-runner.js');
     expect(src).toContain("parsed.kind === 'tools'");
     expect(src).toContain('observations.push');
+  });
+});
+
+describe('文本协议提示词不误导工具选择', () => {
+  it('示例里不再写死 remote_servers（它会把「云服务」引到错误工具）', async () => {
+    const { TOOL_PROTOCOL_PROMPT } = await import('../llm-provider.js');
+    // 示例段（TOOL_CALL 与规则之间）不应出现具体工具名
+    const exampleSeg = TOOL_PROTOCOL_PROMPT.split('示例')[1]?.split('规则')[0] || '';
+    expect(exampleSeg).not.toContain('remote_servers');
+    expect(exampleSeg).toContain('从上面清单里挑');
+  });
+
+  it('写明「按用户问的东西挑工具，不按字面相似的词挑」', async () => {
+    const { TOOL_PROTOCOL_PROMPT } = await import('../llm-provider.js');
+    expect(TOOL_PROTOCOL_PROMPT).toMatch(/按用户问的东西挑工具/);
+    expect(TOOL_PROTOCOL_PROMPT).toMatch(/不要按字面相似的词挑/);
+  });
+
+  it('给出「云服务 → cloud_pai_status，不是 remote_servers」的显式对照', async () => {
+    const { TOOL_PROTOCOL_PROMPT } = await import('../llm-provider.js');
+    // 提示词里用的引号是中文双引号 `"云服务"`，断言放宽到「云服务」附近出现两个工具名
+    expect(TOOL_PROTOCOL_PROMPT).toMatch(/云服务[^\n]{0,20}cloud_pai_status/);
+    expect(TOOL_PROTOCOL_PROMPT).toMatch(/cloud_pai_status[^\n]{0,40}不是[^\n]{0,10}remote_servers/);
+  });
+
+  it('工具清单渲染里两个工具的描述已明确互斥', async () => {
+    const src = read('server/routes/chat.js');
+    expect(src).toContain('这与 remote_servers 完全无关');
   });
 });

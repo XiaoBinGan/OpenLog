@@ -365,8 +365,8 @@ TOOL_CALL: {"tool":"工具名","args":{参数对象}}
 
 FINAL: 给用户的最终回答
 
-示例（要查服务器状态）：
-TOOL_CALL: {"tool":"remote_servers","args":{}}
+示例（**只示范格式，不要照抄工具名**）：
+TOOL_CALL: {"tool":"<从上面清单里挑一个最匹配用户问题的>","args":{}}
 
 规则：
 - 不要输出 TOOL_CALL 以外的任何内容（除了 FINAL）
@@ -374,7 +374,13 @@ TOOL_CALL: {"tool":"remote_servers","args":{}}
 - 不要在 TOOL_CALL 里编造结果，等系统返回
 - **没有真的输出 TOOL_CALL 就等于没执行**：不许在 FINAL 里说「已执行 / 已连接 / 已修复 / 已完成」，
   只能说你还缺什么信息、或问用户要参数
-- 用户说"需要怎么做才能用工具""怎么查"这类问题时，直接给出可复制的具体指令示例，不要空谈`;
+- 用户说"需要怎么做才能用工具""怎么查"这类问题时，直接给出可复制的具体指令示例，不要空谈
+- **按用户问的东西挑工具，不要按字面相似的词挑**。几个容易混的例子：
+  · "云服务" → cloud_pai_status（阿里云 PAI 的配额与利用率），**不是** remote_servers
+  · "服务器连不上" → remote_servers，不是 cloud_pai_status
+  · "集群/节点/Pod" → k8s_*，不是 cloud_pai_*
+  · "模型服务/显存/配额给多了" → infra_services
+- 上面的示例给的是格式模板，工具名必须来自工具清单，照抄示例里的旧工具名会答错问题`;
 
 /** 把工具定义渲染成文本清单（给不支持原生 tools 的模型看） */
 export function renderToolsAsText(tools) {
