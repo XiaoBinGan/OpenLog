@@ -232,8 +232,8 @@ export default function createCloudRouter({ ensureSettings, saveSettings }) {
     // 演示模式：给一份同形状的快照，让「实时利用率」这块也能展示
     if (isDemoMode()) return res.json(demoJson(demoLiveSnapshot()));
 
-    const quotaId = String(req.query.quotaId || '');
-    const regionId = String(req.query.regionId || 'cn-wulanchabu');
+    const quotaId = String(process.env.OPENLOG_PAI_QUOTA || req.query.quotaId || '');
+    const regionId = String(process.env.OPENLOG_PAI_REGION || req.query.regionId || 'cn-wulanchabu');
     const windowMinutes = Math.min(1440, Math.max(5, Number(req.query.windowMinutes) || 60));
     const force = req.query.force === '1';
 
@@ -288,15 +288,16 @@ export default function createCloudRouter({ ensureSettings, saveSettings }) {
       }
       return res.json(demoJson({
         ok: true, source: 'demo', credential: { accessKeyIdMasked: 'DEMO***', isSts: false },
-        quotaId: 'quota-default', regionId: 'cn-wulanchabu',
+        quotaId: process.env.OPENLOG_PAI_QUOTA || 'quota-default',
+        regionId: process.env.OPENLOG_PAI_REGION || 'cn-wulanchabu',
         nodeCount: state.nodes.length, workloadCount: state.instances.length, podCount: state.instances.length,
         summary: liveSnap.summary, byWorkload: byWl, byUser: [...users.values()],
         unattributed: [], errors: [], cached: false,
       }));
     }
 
-    const quotaId = String(req.query.quotaId || '');
-    const regionId = String(req.query.regionId || 'cn-wulanchabu');
+    const quotaId = String(process.env.OPENLOG_PAI_QUOTA || req.query.quotaId || '');
+    const regionId = String(process.env.OPENLOG_PAI_REGION || req.query.regionId || 'cn-wulanchabu');
     const windowMinutes = Math.min(1440, Math.max(5, Number(req.query.windowMinutes) || 60));
     const force = req.query.force === '1';
     const accountId = String(req.query.account || '');
@@ -465,8 +466,9 @@ export default function createCloudRouter({ ensureSettings, saveSettings }) {
 
   /** 生成日报（只生成不发送，页面用来预览） */
   router.get('/api/cloud/aliyun/digest', async (req, res) => {
-    const quotaId = String(req.query.quotaId || 'quota-default');
-    const regionId = String(req.query.regionId || 'cn-wulanchabu');
+    // 配额 ID 属于服务端配置：环境变量优先，其次 query（前端只应传空，不该硬编码）
+    const quotaId = String(process.env.OPENLOG_PAI_QUOTA || req.query.quotaId || '');
+    const regionId = String(process.env.OPENLOG_PAI_REGION || req.query.regionId || 'cn-wulanchabu');
     const policy = readPolicy();
 
     const attr = await getAttribution({ quotaId, regionId, windowMinutes: 60 });
@@ -652,7 +654,7 @@ export default function createCloudRouter({ ensureSettings, saveSettings }) {
     if (ids.length === 0) return res.status(400).json({ error: 'instanceIds 不能为空', code: 'INVALID_REQUEST' });
     if (ids.length > 50) return res.status(400).json({ error: '一次最多 50 个实例', code: 'TOO_MANY' });
 
-    const regionId = String(req.query.regionId || 'cn-wulanchabu');
+    const regionId = String(process.env.OPENLOG_PAI_REGION || req.query.regionId || 'cn-wulanchabu');
     const workspaceId = resolveWorkspace(req);
     const fn = action === 'stop' ? stopInstance : startInstance;
 

@@ -183,7 +183,8 @@ export default function CloudPage() {
   const loadLive = useCallback(async (force = false) => {
     setLiveLoading(true);
     try {
-      const q = new URLSearchParams({ quotaId: 'quota-default', regionId: 'cn-wulanchabu', windowMinutes: '60' });
+      // 不传 quotaId：由服务端按 OPENLOG_PAI_QUOTA 决定（资源 ID 不该出现在前端）
+      const q = new URLSearchParams({ windowMinutes: '60' });
       if (force) q.set('force', '1');
       const data = await apiFetch<LiveSnapshot>(`/api/cloud/aliyun/live?${q}`);
       setLive(data);
@@ -214,7 +215,7 @@ export default function CloudPage() {
     setDigestLoading(true);
     setDigest(null);
     try {
-      const d = await apiFetch<DigestResult>('/api/cloud/aliyun/digest?quotaId=quota-default&regionId=cn-wulanchabu');
+      const d = await apiFetch<DigestResult>('/api/cloud/aliyun/digest');
       setDigest(d);
     } catch (err) {
       setDigest({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -348,7 +349,8 @@ export default function CloudPage() {
   const loadAttribution = useCallback(async (force = false) => {
     setAttrLoading(true);
     try {
-      const q = new URLSearchParams({ quotaId: 'quota-default', regionId: 'cn-wulanchabu', windowMinutes: '60' });
+      // 不传 quotaId：由服务端按 OPENLOG_PAI_QUOTA 决定（资源 ID 不该出现在前端）
+      const q = new URLSearchParams({ windowMinutes: '60' });
       if (force) q.set('force', '1');
       const data = await apiFetch<Attribution>(`/api/cloud/aliyun/attribution?${q}`);
       setAttr(data);
