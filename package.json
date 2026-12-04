@@ -1,6 +1,6 @@
 {
   "name": "openlog",
-  "version": "1.6.0",
+  "version": "1.7.9",
   "description": "智能日志分析与监控系统 - AI-Powered Log Analysis & Monitoring",
   "type": "module",
   "scripts": {
@@ -30,6 +30,7 @@
   "dependencies": {
     "better-sqlite3": "^12.9.0",
     "chokidar": "^3.6.0",
+    "compression": "^1.8.2",
     "cors": "^2.8.5",
     "dockerode": "^4.0.12",
     "dotenv": "^16.4.1",
@@ -55,10 +56,10 @@
   "author": "XiaoBinGan",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/XiaoBinGan/OpenLog.git"
+    "url": "git+https://github.com/openlog-ops/OpenLog.git"
   },
-  "homepage": "https://xiaobingan.github.io/OpenLog/",
+  "homepage": "https://openlog-ops.github.io/OpenLog/",
   "bugs": {
-    "url": "https://github.com/XiaoBinGan/OpenLog/issues"
+    "url": "https://github.com/openlog-ops/OpenLog/issues"
   }
 }
