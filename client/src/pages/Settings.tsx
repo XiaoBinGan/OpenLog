@@ -27,10 +27,20 @@ import CapacityAlertSection from './settings/CapacityAlertSection';
 import MfuSection from './settings/MfuSection';
 
 export default function Settings() {
+  /**
+   * ⚠️ 这里的初始值刻意留空，不再预置 Ollama 的地址与模型。
+   *
+   * 原来写的是 `openaiBaseUrl: 'http://localhost:11434/v1'`、`model: 'qwen3.5:9b'`。
+   * 一旦 `/api/settings` 请求失败或还没返回（服务重启、网络抖动），页面显示的就是
+   * 这两个默认值；用户此时点一下保存，Ollama 就被写进 DB —— 手填的中转站地址被冲掉。
+   * 这就是「配置又没了、默认总跑到 ollama」的根因。
+   *
+   * 留空 + settingsLoaded 门禁：没拿到真实配置之前，不允许保存。
+   */
   const [settings, setSettings] = useState<SettingsType>({
     openaiApiKey: '',
-    openaiBaseUrl: 'http://localhost:11434/v1',
-    model: 'qwen3.5:9b',
+    openaiBaseUrl: '',
+    model: '',
     logPath: '',
     watchFiles: '*.log',
     refreshInterval: '5000',
@@ -60,6 +70,9 @@ export default function Settings() {
     ],
   });
   const [provider, setProvider] = useState('ollama');
+  /** 真实配置是否已从服务端拿到。false 时禁止保存 —— 避免用默认值覆盖真实配置 */
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string>('');
   const [customModel, setCustomModel] = useState('');
   const [saved, setSaved] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -74,15 +87,20 @@ export default function Settings() {
         // merge with defaults so no field becomes undefined
         setSettings(prev => ({ ...prev, ...data }));
         // Auto-detect provider from baseUrl
+        // 匹配不到预设就是自定义（中转站）—— 这是正确答案，不要回落 ollama
         const matched = providers.find(p => p.baseUrl && p.baseUrl === data.openaiBaseUrl);
         setProvider(matched?.id || 'custom');
+        setSettingsLoaded(true);
         // If model not in preset list, set as custom
         const allModels = providers.flatMap(p => p.models);
         if (data.model && !allModels.includes(data.model)) {
           setCustomModel(data.model);
         }
       })
-      .catch((err: unknown) => console.error('Failed to load settings:', err));
+      .catch((err: unknown) => {
+        console.error('Failed to load settings:', err);
+        setLoadError(err instanceof Error ? err.message : String(err));
+      });
 
     // Load remote servers for Docker host dropdown + MFU 数据源
     apiFetch<{ servers?: any[] }>('/api/remote/servers')
@@ -140,6 +158,14 @@ export default function Settings() {
   }, []);
 
   const handleSave = async () => {
+    /**
+     * 门禁：真实配置没拿到之前不允许保存。
+     * 否则一次请求失败就会把页面上的默认值（曾经是 Ollama）写进 DB，覆盖用户的中转站。
+     */
+    if (!settingsLoaded) {
+      toast.error(loadError ? `配置未加载成功（${loadError}），请刷新后重试` : '配置还在加载中，请稍候再保存');
+      return;
+    }
     setSaving(true);
     setSaved(false);
     setTestResult(null);
@@ -276,11 +302,14 @@ export default function Settings() {
         )}
         <button
           onClick={handleSave}
-          disabled={saving}
-          className="px-6 py-2.5 rounded-lg bg-gradient-to-r from-accent-600 to-accent-500 hover:from-accent-500 hover:to-accent-400 transition-all disabled:opacity-50 flex items-center gap-2 font-semibold"
+          disabled={saving || !settingsLoaded}
+          title={!settingsLoaded ? (loadError ? `配置加载失败：${loadError}` : '配置加载中，暂不可保存') : undefined}
+          className="px-6 py-2.5 rounded-lg bg-gradient-to-r from-accent-600 to-accent-500 hover:from-accent-500 hover:to-accent-400 transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2 font-semibold"
         >
           {saving ? (
             <><RefreshCw className="w-5 h-5 animate-spin" />保存中...</>
+          ) : !settingsLoaded ? (
+            <><RefreshCw className="w-5 h-5 animate-spin" />{loadError ? '加载失败' : '加载中...'}</>
           ) : (
             <><Save className="w-5 h-5" />保存设置</>
           )}

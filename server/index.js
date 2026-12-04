@@ -393,6 +393,8 @@ async function initDatabase() {
     await initDb();
     console.log('[DB] 数据库初始化完成');
     ensureSettings();
+    // 加速卡资源键：DB 就绪后再应用（顶层那处已移除，原因见 ensureSettings 注释）
+    applyAcceleratorResourceKeys(ensureSettings()?.acceleratorExtraResourceKeys);
 
     // 日志持久化的前置条件（P0-2）：log_records.machine_id 是硬外键，
     // machines 表里必须先有 id='default' 那一行，否则开启 logPersistence 后
@@ -1008,16 +1010,32 @@ const defaultSettings = {
 // Settings - 懒加载，数据库初始化完成后加载
 let settings = null;
 
+/**
+ * 取设置（带缓存）。
+ *
+ * ⚠️ 关键约束：**DB 未就绪时绝不能把默认值写进 `settings`**。
+ *
+ * 曾经踩过：模块顶层有一句 `applyAcceleratorResourceKeys(ensureSettings()?...)`，
+ * 它在 `initDatabase()` 之前执行。那时 `getDb()` 抛错 → `loadSettings()` 返回 null
+ * → `settings = defaultSettings` 被永久锁死；等 DB 起来后 `if (!settings)` 不再进入，
+ * 于是**每次启动都用默认值**（Ollama 的 localhost:11434），用户手填的中转站地址
+ * 在内存里被覆盖 —— 表现为「配置又没了、默认总跑到 ollama」。
+ *
+ * 现在：DB 未就绪时返回一份**临时副本**（不赋值给模块变量），等就绪后正常加载。
+ */
 function ensureSettings() {
-  if (!settings) {
-    const saved = loadSettings();
-    if (saved) {
-      // 合并默认值：新字段用默认值，已有字段保持不变
-      settings = { ...defaultSettings, ...saved };
-    } else {
-      settings = defaultSettings;
-    }
+  if (settings) return settings;
+  const saved = loadSettings();
+  if (saved) {
+    // 合并默认值：新字段用默认值，已有字段保持不变
+    settings = { ...defaultSettings, ...saved };
+    return settings;
   }
+  if (!isDbReady()) {
+    // 数据库还没初始化完 —— 给一份临时默认，但不缓存，避免锁死
+    return { ...defaultSettings };
+  }
+  settings = defaultSettings;
   return settings;
 }
 
@@ -2505,8 +2523,9 @@ function applyAcceleratorResourceKeys(keys) {
     console.warn(`[Accelerator] 额外资源键应用失败（沿用内置白名单）：${errorMessage(err)}`);
   }
 }
-// 启动即应用（默认空数组；用户配了设置项后 PUT 会再调一次）
-applyAcceleratorResourceKeys(ensureSettings()?.acceleratorExtraResourceKeys);
+// 注意：这里**不要**在模块顶层调 ensureSettings()。
+// 顶层执行时 DB 还没初始化，会把默认值锁进缓存（见 ensureSettings 的注释）。
+// 真正的首次应用挪到 initDatabase() 里，在 await initDb() 之后。
 
 app.use(createSettingsRouter({
   ensureSettings, saveSettings, startLogWatcher,

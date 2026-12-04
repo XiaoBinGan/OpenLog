@@ -20,6 +20,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Cloud, FileText, Plug, RefreshCw, Send, Settings2, TrendingDown } from 'lucide-react';
 import { apiFetch } from '../api/client';
+import InstanceDrawer from './cloud/InstanceDrawer';
 
 interface QuotaRow {
   quotaName: string; quotaId: string;
@@ -150,6 +151,10 @@ export default function CloudPage() {
   const [digestLoading, setDigestLoading] = useState(false);
   const [webhook, setWebhook] = useState('');
   const [pushMsg, setPushMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [detailFor, setDetailFor] = useState<string>('');
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [batchMsg, setBatchMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [batching, setBatching] = useState(false);
   const [actionMsg, setActionMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const load = useCallback(async () => {
@@ -229,6 +234,32 @@ export default function CloudPage() {
   };
 
   /** 预览：不联网、不签名，只拼出将要发出的请求 + 权限缺口 */
+  /** 批量停止：串行执行，逐个汇报（不因一个失败就中断） */
+  const runBatch = async (action: 'stop' | 'start') => {
+    if (selected.size === 0) return;
+    setBatching(true);
+    setBatchMsg(null);
+    try {
+      const r = await apiFetch<{ ok: boolean; total: number; succeeded: number; failed: number; results: Array<{ instanceId: string; permission?: { hint: string } | null; error?: string }> }>(
+        '/api/cloud/aliyun/instances/batch',
+        { method: 'POST', body: JSON.stringify({ action, instanceIds: [...selected] }) },
+      );
+      const firstFail = r.results.find((x) => !x.permission && x.error === undefined ? false : x.permission || x.error);
+      setBatchMsg({
+        ok: r.ok,
+        text: r.ok
+          ? `已提交 ${r.succeeded} 个${action === 'stop' ? '停止' : '启动'}`
+          : `${r.succeeded}/${r.total} 成功；失败原因：${firstFail?.permission?.hint || firstFail?.error || '见控制台'}`,
+      });
+      if (r.ok) setSelected(new Set());
+      void loadAttribution(true);
+    } catch (err) {
+      setBatchMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBatching(false);
+    }
+  };
+
   const openPreview = async (instanceId: string) => {
     setPreviewFor(instanceId);
     setPreview(null);
@@ -642,11 +673,50 @@ export default function CloudPage() {
             {/* 按工作负载 */}
             {attr.byWorkload && attr.byWorkload.filter((w) => w.idleCards > 0).length > 0 && (
               <div>
-                <p className="text-[11px] text-dark-500 mb-1.5">按工作负载（只列有空转卡的）</p>
+                <div className="flex items-center justify-between mb-1.5">
+                  <p className="text-[11px] text-dark-500">按工作负载（只列有空转卡的）</p>
+                  {selected.size > 0 && (
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] text-dark-400">已选 {selected.size} 个</span>
+                      <button
+                        onClick={() => void runBatch('stop')}
+                        disabled={batching}
+                        className="px-2 py-0.5 rounded border border-red-500/40 bg-red-500/10 text-[10px] text-red-300 hover:bg-red-500/20 disabled:opacity-50"
+                      >{batching ? '执行中…' : '批量停止'}</button>
+                      <button
+                        onClick={() => void runBatch('start')}
+                        disabled={batching}
+                        className="px-2 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/10 text-[10px] text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
+                      >批量启动</button>
+                      <button
+                        onClick={() => setSelected(new Set())}
+                        className="px-2 py-0.5 rounded border border-dark-700 text-[10px] text-dark-500 hover:text-dark-300"
+                      >清空</button>
+                    </div>
+                  )}
+                </div>
+                {batchMsg && (
+                  <p className={`text-[10px] mb-1.5 ${batchMsg.ok ? 'text-emerald-300' : 'text-amber-300'}`}>{batchMsg.text}</p>
+                )}
                 <div className="overflow-x-auto">
                   <table className="w-full text-xs">
                     <thead>
                       <tr className="text-dark-500 border-b border-dark-700/60">
+                        <th className="w-6 py-1.5 pr-1">
+                          <input
+                            type="checkbox"
+                            aria-label="全选可操作实例"
+                            className="cursor-pointer"
+                            checked={(() => {
+                              const rows = (attr.byWorkload ?? []).filter((w) => w.idleCards > 0 && w.workloadType === 'dsw');
+                              return rows.length > 0 && rows.every((w) => selected.has(w.workloadId));
+                            })()}
+                            onChange={(e) => {
+                              const rows = (attr.byWorkload ?? []).filter((w) => w.idleCards > 0 && w.workloadType === 'dsw');
+                              setSelected(e.target.checked ? new Set(rows.map((w) => w.workloadId)) : new Set());
+                            }}
+                          />
+                        </th>
                         <th className="text-left py-1.5 pr-3 font-normal">工作负载</th>
                         <th className="text-left py-1.5 pr-3 font-normal">类型</th>
                         <th className="text-right py-1.5 pr-3 font-normal">空转</th>
@@ -658,6 +728,20 @@ export default function CloudPage() {
                     <tbody>
                       {attr.byWorkload.filter((w) => w.idleCards > 0).map((w) => (
                         <tr key={w.workloadId} className="border-b border-dark-800/60 last:border-0">
+                          <td className="py-1.5 pr-1">
+                            <input
+                              type="checkbox"
+                              aria-label={`选择 ${w.workloadName || w.workloadId}`}
+                              className="cursor-pointer"
+                              disabled={w.workloadType !== 'dsw'}
+                              checked={selected.has(w.workloadId)}
+                              onChange={(e) => {
+                                const next = new Set(selected);
+                                if (e.target.checked) next.add(w.workloadId); else next.delete(w.workloadId);
+                                setSelected(next);
+                              }}
+                            />
+                          </td>
                           <td className="py-1.5 pr-3 text-dark-300 truncate max-w-[240px]" title={w.workloadId}>{w.workloadName || w.workloadId}</td>
                           <td className="py-1.5 pr-3">
                             <span className={`px-1.5 py-0.5 rounded text-[10px] ${w.workloadType === 'dlc' ? 'bg-purple-500/20 text-purple-300' : 'bg-sky-500/20 text-sky-300'}`}>
@@ -667,7 +751,15 @@ export default function CloudPage() {
                           <td className="py-1.5 pr-3 text-right font-mono text-red-300">{w.idleCards}/{w.sampledCards}</td>
                           <td className="py-1.5 pr-3 text-right font-mono text-dark-500">{w.avgUtilization ?? '—'}%</td>
                           <td className="py-1.5 pr-3 text-dark-400 truncate max-w-[160px]" title={w.userName}>{w.userName || '—'}</td>
-                          <td className="py-1.5 text-right">
+                          <td className="py-1.5 text-right whitespace-nowrap">
+                            <button
+                              onClick={() => setDetailFor(w.workloadId)}
+                              disabled={w.workloadType !== 'dsw'}
+                              title={w.workloadType !== 'dsw' ? '训练任务（DLC）不提供实例级操作' : ''}
+                              className="text-[10px] px-2 py-0.5 rounded border border-dark-700 text-dark-400 hover:text-sky-300 hover:border-sky-500/40 disabled:opacity-30 disabled:cursor-not-allowed mr-1"
+                            >
+                              详情
+                            </button>
                             <button
                               onClick={() => void openPreview(w.workloadId)}
                               disabled={w.workloadType !== 'dsw'}
@@ -687,6 +779,15 @@ export default function CloudPage() {
           </div>
         )}
       </section>
+
+      {/* 实例详情抽屉 */}
+      {detailFor && (
+        <InstanceDrawer
+          instanceId={detailFor}
+          onClose={() => setDetailFor('')}
+          onActionDone={() => void loadAttribution(true)}
+        />
+      )}
 
       {/* 停止预览弹窗 */}
       {previewFor && (

@@ -24,7 +24,12 @@ import { getLiveSnapshot, credentialsFromEnv, describeCredentials } from '../pai
 import { getAttribution } from '../pai/attribution-live.js';
 import { DEFAULT_POLICY, normalizePolicy, classifyWaste } from '../pai/policy.js';
 import { buildDailyDigest, consoleUrlFor } from '../pai/digest.js';
-import { stopInstance, startInstance, getInstance, deleteInstance } from '../pai/dsw.js';
+import {
+  stopInstance, startInstance, getInstance, deleteInstance,
+  getInstanceEvents, getInstanceMetrics, listInstanceStatistics,
+  createIdleInstanceCuller, deleteIdleInstanceCuller,
+  createInstanceShutdownTimer, deleteInstanceShutdownTimer, getInstanceShutdownTimer,
+} from '../pai/dsw.js';
 
 // 只读约束：本路由只用 listInstances / getIdleInstanceCuller 两个封装，
 // 它们内部固定 Action=ListInstances / GetIdleInstanceCuller —— 没有 Stop/Delete 的入口。
@@ -513,6 +518,174 @@ export default function createCloudRouter({ ensureSettings, saveSettings }) {
     } catch (err) {
       return res.status(502).json({ error: `推送失败：${err?.message || err}`, code: 'SEND_FAILED' });
     }
+  });
+
+  // ══════════════════════════════════════════════════════════════
+  // 实例详情与管控（功能齐备；权限不足时如实返回缺口，不隐藏入口）
+  //
+  // 设计原则：**入口一律存在**。没权限就让用户看到「需要哪个 RAM action」，
+  // 而不是把按钮藏起来 —— 藏起来的话，用户根本不知道该去申请什么。
+  // ══════════════════════════════════════════════════════════════
+
+  /** 统一的 DSW 调用包装：把 NoPermissionError 翻成可操作的缺口说明 */
+  async function wrapDsw(res, fn, { action, detail } = {}) {
+    try {
+      const r = await fn();
+      if (r.dryRun) return res.json({ ok: true, dryRun: true, request: r.request });
+      if (r.ok) return res.json({ ok: true, status: r.status, body: r.body });
+      return res.status(502).json({
+        ok: false, status: r.status, code: r.code, error: r.error,
+        permission: explainPermission(r.error),
+        action, detail,
+      });
+    } catch (err) {
+      return res.status(502).json({ ok: false, error: err?.message || String(err), action, detail });
+    }
+  }
+
+  /** 实例完整详情：配置 + 事件 + 指标 + 闲置保护 + 定时关机 */
+  router.get('/api/cloud/aliyun/instances/:id', async (req, res) => {
+    const { credentials, error, code } = dswCredentials(String(req.query.account || ''));
+    if (error) return res.status(409).json({ error, code });
+    const instanceId = String(req.params.id || '');
+    const base = {
+      credentials, regionId: String(req.query.regionId || 'cn-wulanchabu'),
+      workspaceId: resolveWorkspace(req), instanceId,
+    };
+
+    const [inst, culler, timer, events, metrics] = await Promise.all([
+      getInstance(base),
+      getIdleInstanceCuller(base),
+      getInstanceShutdownTimer(base),
+      getInstanceEvents({ ...base, pageSize: 50 }),
+      getInstanceMetrics({ ...base, metricType: req.query.metricType || 'GpuCoreUsage' }),
+    ]);
+
+    // 权限缺口汇总：哪几项读不到、各自需要什么
+    const gaps = [];
+    for (const [name, r, hint] of [
+      ['GetInstance', inst, '读实例配置'],
+      ['GetIdleInstanceCuller', culler, '读闲置自动停止配置'],
+      ['GetInstanceShutdownTimer', timer, '读定时关机'],
+      ['GetInstanceEvents', events, '读实例事件'],
+      ['GetInstanceMetrics', metrics, '读实例指标'],
+    ]) {
+      if (!r.ok) {
+        const perm = explainPermission(r.error);
+        gaps.push({ api: name, for: hint, code: r.code, error: r.error, permission: perm });
+      }
+    }
+
+    res.json({
+      ok: true,
+      instanceId,
+      instance: inst.ok ? inst.body : null,
+      idleProtection: culler.ok ? culler.body : null,
+      shutdownTimer: timer.ok ? timer.body : null,
+      events: events.ok ? (events.body?.Events || events.body?.events || []) : null,
+      metrics: metrics.ok ? metrics.body : null,
+      /** 读不到的项与原因 —— 前端据此显示「缺什么权限」，而不是当页面坏了 */
+      gaps,
+    });
+  });
+
+  /** 闲置自动停止（culler）—— 读 / 写 / 删 */
+  router.get('/api/cloud/aliyun/instances/:id/culler', async (req, res) => {
+    const { credentials, error, code } = dswCredentials(String(req.query.account || ''));
+    if (error) return res.status(409).json({ error, code });
+    const base = { credentials, regionId: String(req.query.regionId || 'cn-wulanchabu'), workspaceId: resolveWorkspace(req), instanceId: String(req.params.id || '') };
+    return wrapDsw(res, () => getIdleInstanceCuller(base), { action: 'PaiDSW:GetIdleInstanceCuller' });
+  });
+
+  router.put('/api/cloud/aliyun/instances/:id/culler', async (req, res) => {
+    const { credentials, error, code } = dswCredentials(String(req.query.account || ''));
+    if (error) return res.status(409).json({ error, code });
+    const base = { credentials, regionId: String(req.query.regionId || 'cn-wulanchabu'), workspaceId: resolveWorkspace(req), instanceId: String(req.params.id || '') };
+    const body = {
+      cpuPercentThreshold: Number(req.body?.cpuPercentThreshold ?? 20),
+      gpuPercentThreshold: Number(req.body?.gpuPercentThreshold ?? 10),
+      maxIdleTimeInMinutes: Number(req.body?.maxIdleTimeInMinutes ?? 120),
+    };
+    const dryRun = req.query.dryRun === '1';
+    return wrapDsw(res, () => createIdleInstanceCuller(dryRun, { ...base, ...body }), {
+      action: 'PaiDSW:CreateIdleInstanceCuller',
+      detail: `闲置策略：CPU<${body.cpuPercentThreshold}% 且 GPU<${body.gpuPercentThreshold}% 持续 ${body.maxIdleTimeInMinutes} 分钟自动停止`,
+    });
+  });
+
+  router.delete('/api/cloud/aliyun/instances/:id/culler', async (req, res) => {
+    const { credentials, error, code } = dswCredentials(String(req.query.account || ''));
+    if (error) return res.status(409).json({ error, code });
+    const base = { credentials, regionId: String(req.query.regionId || 'cn-wulanchabu'), workspaceId: resolveWorkspace(req), instanceId: String(req.params.id || '') };
+    const dryRun = req.query.dryRun === '1';
+    return wrapDsw(res, () => deleteIdleInstanceCuller(dryRun, base), { action: 'PaiDSW:DeleteIdleInstanceCuller' });
+  });
+
+  /** 定时关机 */
+  router.put('/api/cloud/aliyun/instances/:id/shutdown-timer', async (req, res) => {
+    const { credentials, error, code } = dswCredentials(String(req.query.account || ''));
+    if (error) return res.status(409).json({ error, code });
+    const base = { credentials, regionId: String(req.query.regionId || 'cn-wulanchabu'), workspaceId: resolveWorkspace(req), instanceId: String(req.params.id || '') };
+    const dueTime = String(req.body?.dueTime || '');
+    if (!dueTime) return res.status(400).json({ error: 'dueTime 必填（ISO8601，如 2026-12-04T20:00:00Z）', code: 'INVALID_REQUEST' });
+    return wrapDsw(res, () => createInstanceShutdownTimer(false, { ...base, dueTime }), { action: 'PaiDSW:CreateInstanceShutdownTimer', detail: `到 ${dueTime} 自动关机` });
+  });
+
+  router.delete('/api/cloud/aliyun/instances/:id/shutdown-timer', async (req, res) => {
+    const { credentials, error, code } = dswCredentials(String(req.query.account || ''));
+    if (error) return res.status(409).json({ error, code });
+    const base = { credentials, regionId: String(req.query.regionId || 'cn-wulanchabu'), workspaceId: resolveWorkspace(req), instanceId: String(req.params.id || '') };
+    return wrapDsw(res, () => deleteInstanceShutdownTimer(false, base), { action: 'PaiDSW:DeleteInstanceShutdownTimer' });
+  });
+
+  /** 批量操作：串行执行，逐个汇报（不因一个失败就中断，也不假装全部成功） */
+  router.post('/api/cloud/aliyun/instances/batch', async (req, res) => {
+    const { credentials, error, code } = dswCredentials(String(req.query.account || ''));
+    if (error) return res.status(409).json({ error, code });
+
+    const action = String(req.body?.action || '');
+    const ids = Array.isArray(req.body?.instanceIds) ? req.body.instanceIds.map(String).filter(Boolean) : [];
+    if (!['stop', 'start'].includes(action)) {
+      return res.status(400).json({ error: 'action 只能是 stop / start', code: 'INVALID_ACTION' });
+    }
+    if (ids.length === 0) return res.status(400).json({ error: 'instanceIds 不能为空', code: 'INVALID_REQUEST' });
+    if (ids.length > 50) return res.status(400).json({ error: '一次最多 50 个实例', code: 'TOO_MANY' });
+
+    const regionId = String(req.query.regionId || 'cn-wulanchabu');
+    const workspaceId = resolveWorkspace(req);
+    const fn = action === 'stop' ? stopInstance : startInstance;
+
+    const results = [];
+    for (const instanceId of ids) {
+      try {
+        const r = await fn(false, { credentials, regionId, workspaceId, instanceId });
+        results.push({
+          instanceId, ok: r.ok, status: r.status, code: r.code,
+          error: r.ok ? undefined : r.error,
+          permission: r.ok ? undefined : explainPermission(r.error),
+        });
+      } catch (err) {
+        results.push({ instanceId, ok: false, error: err?.message || String(err) });
+      }
+    }
+
+    const okCount = results.filter((r) => r.ok).length;
+    res.json({
+      ok: okCount === results.length,
+      action,
+      total: results.length,
+      succeeded: okCount,
+      failed: results.length - okCount,
+      results,
+    });
+  });
+
+  /** 实例统计（读接口，用于列表头部） */
+  router.get('/api/cloud/aliyun/instances-statistics', async (req, res) => {
+    const { credentials, error, code } = dswCredentials(String(req.query.account || ''));
+    if (error) return res.status(409).json({ error, code });
+    const base = { credentials, regionId: String(req.query.regionId || 'cn-wulanchabu'), workspaceId: resolveWorkspace(req) };
+    return wrapDsw(res, () => listInstanceStatistics(base), { action: 'PaiDSW:ListInstanceStatistics' });
   });
 
   // ── 导入控制台文本 ──
