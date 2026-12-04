@@ -296,7 +296,8 @@ export function parseQuotaCards(text) {
   if (!raw.trim()) return [];
 
   // 以 quotaId 出现的位置切块：一个配额一块
-  const idMatches = [...raw.matchAll(/\b(quota[a-z0-9]{4,})\b/gi)];
+  // 配额 ID 允许连字符：脱敏/测试里常见 quota-test-a 这类形式（阿里云正式 ID 是纯字母数字）
+  const idMatches = [...raw.matchAll(/\b(quota[a-z0-9-]{3,})\b/gi)];
   if (idMatches.length === 0) return [];
 
   const blocks = idMatches.map((m, i) => {

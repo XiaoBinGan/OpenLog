@@ -24,9 +24,9 @@ const NODE_LINES = [
 
 /** 真实实例行（4 卡 / 16 卡 / 2 卡） */
 const INSTANCE_LINES = [
-  'AICAD-img2cad-train-1 dsw-a03r7vzg0t0yof6vr4 | DSW | ai_pai_quota quota-default | 1 | Experiment 200001 | 运行中 | - | 0 | 4 | 24.000GiB | - | 已调度',
-  'rule-query-gspo dlc8nrkzv0sx4iqw | DLC | ai_pai_quota quota-default | 1 | Experiment 200001 | 运行中 | 详情 | 16 | 160 | 1.563TiB | - | 已调度',
-  'draft2cad_jzy dsw-q8gsoyhqvaceqjlgsc | DSW | ai_pai_quota quota-default | 3 | Experiment 200001 | 运行中 | - | 2 | 16 | 128.000GiB | - | 已调度',
+  'AICAD-img2cad-train-1 dsw-a03r7vzg0t0yof6vr4 | DSW | ai_pai_quota quota-test-a | 1 | Experiment 200001 | 运行中 | - | 0 | 4 | 24.000GiB | - | 已调度',
+  'rule-query-gspo dlc8nrkzv0sx4iqw | DLC | ai_pai_quota quota-test-a | 1 | Experiment 200001 | 运行中 | 详情 | 16 | 160 | 1.563TiB | - | 已调度',
+  'draft2cad_jzy dsw-q8gsoyhqvaceqjlgsc | DSW | ai_pai_quota quota-test-a | 3 | Experiment 200001 | 运行中 | - | 2 | 16 | 128.000GiB | - | 已调度',
 ];
 
 const SAMPLE_TEXT = [...NODE_LINES, ...INSTANCE_LINES].join('\n');
@@ -138,7 +138,7 @@ describe('浪费接口的诚实性', () => {
 describe('配额卡片（下拉选择器视图）', () => {
   /** 243 控制台截图里的真实内容 */
   const QUOTA_TEXT = `灵骏智算-ai_pai_quota
-quota-default
+quota-test-a
 GPU卡数 (用量/总量)  76 / 96
 CPU核数 (用量/总量)  692 / 1104
 内存 (GiB) (用量/总量)  6080 / 10800
@@ -220,7 +220,7 @@ CPU核数 (用量/总量)  24 / 48
 
   it('灵骏（两段内存）与通用计算（三段内存）混在一起也能各自解析对', async () => {
     const mixed = `灵骏智算-ai_pai_quota
-quota-default
+quota-test-a
 GPU卡数 (用量/总量)  76 / 96
 CPU核数 (用量/总量)  692 / 1104
 内存 (GiB) (用量/总量)  6080 / 10800
@@ -228,7 +228,7 @@ ${GENERAL_TEXT}`;
     await post('/api/cloud/aliyun/import', { text: mixed });
     const state = await fetch(`${base}/api/cloud/aliyun/state`).then((x) => x.json());
     expect(state.quotas).toHaveLength(3);
-    const lingjun = state.quotas.find((q) => q.quotaId === 'quota-default');
+    const lingjun = state.quotas.find((q) => q.quotaId === 'quota-test-a');
     const l20 = state.quotas.find((q) => q.quotaId === 'quota-test-l20');
     expect(lingjun.memTotalGiB).toBe(10800);
     expect(l20.memTotalGiB).toBe(1024);
