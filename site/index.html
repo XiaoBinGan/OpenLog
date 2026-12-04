@@ -60,6 +60,7 @@ html[lang="en"] .deck-caption span{overflow-wrap:anywhere}
       <span class="brand-tag">node</span>
     </a>
     <nav class="nav-links" id="nav-links" aria-label="站点导航" data-i18n-aria="nav_site">
+      <a href="#infra" class="hot">AI Infra</a>
       <a href="#why" data-i18n="nav_why">为什么</a>
       <a href="#fde" class="hot">FDE</a>
       <a href="#product" data-i18n="nav_product">产品</a>
@@ -74,7 +75,7 @@ html[lang="en"] .deck-caption span{overflow-wrap:anywhere}
         <button type="button" data-lang="zh" lang="zh-CN" aria-pressed="true" class="is-active">中文</button>
         <button type="button" data-lang="en" lang="en" aria-pressed="false">English</button>
       </div>
-      <a class="btn btn-primary btn-sm" href="https://github.com/XiaoBinGan/OpenLog" target="_blank" rel="noopener" data-i18n="nav_try">GitHub 仓库</a>
+      <a class="btn btn-primary btn-sm" href="https://github.com/openlog-ops/OpenLog" target="_blank" rel="noopener" data-i18n="nav_try">GitHub 仓库</a>
       <button class="nav-burger" id="nav-burger" type="button" aria-label="打开导航菜单" data-i18n-aria="nav_menu_open" data-i18n-aria-alt="nav_menu_close" aria-expanded="false" aria-controls="nav-links">
         <span></span><span></span><span></span>
       </button>
@@ -90,15 +91,16 @@ html[lang="en"] .deck-caption span{overflow-wrap:anywhere}
       <div class="hero-copy reveal">
         <p class="kicker" data-i18n="hero_kicker">Self-hosted · 内网可用</p>
         <h1><span class="nw" data-i18n="hero_h1a">把运维的「看」</span><span class="nw" data-i18n="hero_h1b">和「动手」</span><br /><em data-i18n="hero_h1c">放进同一个面板</em></h1>
-        <p class="lead" data-i18n="hero_lead">
-          日志分析、GPU / MFU 监控、Docker 管理、远程服务器运维、AI 运维助手，
-          收进一个 Web 面板。13 个页面共享同一套鉴权、同一份数据、同一套告警通道。
+        <p class="lead" data-i18n-html="hero_lead">
+          从日志、GPU / MFU、Docker、远程服务器，到 <strong>AI Infra：把模型放得下、跑得稳、退得回</strong>——
+          13 个页面共享同一套鉴权、同一份数据、同一套告警通道。
         </p>
         <div class="hero-cta">
-          <a class="btn btn-primary" href="https://github.com/XiaoBinGan/OpenLog" target="_blank" rel="noopener" data-i18n-html="hero_cta1">查看源码 <span aria-hidden="true">→</span></a>
+          <a class="btn btn-primary" href="https://github.com/openlog-ops/OpenLog" target="_blank" rel="noopener" data-i18n-html="hero_cta1">查看源码 <span aria-hidden="true">→</span></a>
           <a class="btn btn-ghost" href="#features" data-i18n="hero_cta2">看核心能力</a>
         </div>
         <ul class="chips" aria-label="核心特性" data-i18n-aria="hero_chips">
+          <li data-i18n="chip_infra">AI Infra 预检 · 回滚</li>
           <li data-i18n="log_alerts">日志实时告警</li>
           <li>GPU / MFU</li>
           <li>Docker over SSH</li>
@@ -330,6 +332,42 @@ html[lang="en"] .deck-caption span{overflow-wrap:anywhere}
     </div>
   </section>
 
+  <!-- ========== AI Infra 能力层 ========== -->
+  <section id="infra">
+    <div class="wrap">
+      <div class="sec-head reveal">
+        <p class="kicker">AI Infra</p>
+        <h2 data-i18n="infra_h">AI Infra — 让模型真的跑起来</h2>
+        <p class="sec-sub" data-i18n="infra_sub">这一层把「模型 + 引擎 + vGPU 配额 + 副本」变成 inference / infra-test 里真在跑的服务：先预检、先出 diff、每一步都能回滚。</p>
+      </div>
+      <div class="pages-grid">
+        <article class="page-card reveal"><h3 data-i18n="infra_pre_h">两项预检，结论上屏</h3><p data-i18n="infra_pre_p">「配额放得进卡吗」看单卡剩余显存，「模型放得进配额吗」看权重 + 引擎开销 + KV。两档结论（放得下 / 勉强够 / 放不下）直接渲染在预览里，**没有结论时显示「未验证」而不是「放得下」**。</p></article>
+        <article class="page-card reveal"><h3 data-i18n="infra_steps_h">七步执行</h3><p data-i18n="infra_steps_p">护栏 → 干跑 → 快照 → 应用 → 滚动 → 配额实证 → 端点；任一步失败自动回滚。配额实证要读回 hami.io/vgpu-devices-allocated，不是「提交成功就算成功」。</p></article>
+        <article class="page-card reveal"><h3 data-i18n="infra_rollback_h">回滚到指定版本</h3><p data-i18n="infra_rollback_p">快照按版本留存，「回到 v3」回到的是 v3 那版的对象原样，不是「退回一步」。回滚本身也写历史 —— 否则下次「回到上一版」的参照物还是错的。</p></article>
+        <article class="page-card reveal"><h3 data-i18n="infra_gateway_h">网关注册的「半成功」</h3><p data-i18n="infra_gateway_p">服务起来了、但端口冲突或 reload 没打上时，外部根本访问不到。这种情况单独标成半成功（服务已就绪 / 路由未生效），不会被「已执行 7 个步骤」的绿字盖过去。</p></article>
+        <article class="page-card reveal"><h3 data-i18n="infra_kv_h">KV 按元数据算</h3><p data-i18n="infra_kv_p">读模型文件（GGUF 头 / config.json）拿层数、KV 头数、head_dim、KV 精度，再按公式算 —— 混合架构 + GQA + int8 KV 的模型实测与经验值差 149 倍（32 GiB vs 219 MiB）。</p></article>
+        <article class="page-card reveal"><h3 data-i18n="infra_measured_h">实测优先</h3><p data-i18n="infra_measured_p">卸载型引擎（expert offload / mmap）磁盘文件 ≠ 显存占用（63 GB 文件实测只占 13.3 GiB），跑一次基准把实测值回填成权重口径，预检的 basis 随之变成 measured。</p></article>
+      </div>
+      <div class="band reveal" aria-label="AI Infra 真机数字" data-i18n-aria="infra_band_aria" style="margin-top:26px;border-radius:12px;border:1px solid rgba(42,49,60,.7)">
+        <div class="band-grid" style="grid-template-columns:repeat(4,minmax(0,1fr))">
+          <div class="stat"><b>28672<i>MiB</i></b><span data-i18n="infra_num1">32B-AWQ 判「放得下」→ 实测 25076（误差 &lt;4%）</span></div>
+          <div class="stat"><b>23284<i>MiB</i></b><span data-i18n="infra_num2">同一模型判「放不下」→ 真机 KV 为负、CUDA OOM</span></div>
+          <div class="stat"><b>63<i>GB → 13.3 GiB</i></b><span data-i18n="infra_num3">Q2 卸载型引擎：磁盘文件 ≠ 显存占用</span></div>
+          <div class="stat"><b>149<i>×</i></b><span data-i18n="infra_num4">混合架构 + int8 KV：经验值 vs 按元数据算</span></div>
+        </div>
+      </div>
+      <article class="page-card page-card-cta reveal" style="margin-top:22px">
+        <h3 data-i18n="infra_scope_h">改动边界</h3>
+        <p data-i18n="infra_scope_p">写能力默认关闭（OPENLOG_K8S_INFRA=1 才启用）· 只动 inference / infra-test · 只改带 managedBy=openlog-infra 的对象</p>
+        <a class="link" href="https://github.com/openlog-ops/OpenLog/blob/main/docs/INFRA.md" target="_blank" rel="noopener">docs/INFRA.md →</a>
+      </article>
+    </div>
+  </section>
+
+
+
+
+
   <!-- ========== 数字带 ========== -->
   <section class="band" aria-label="关键数字" data-i18n-aria="band_aria">
     <div class="wrap band-grid">
@@ -554,6 +592,7 @@ html[lang="en"] .deck-caption span{overflow-wrap:anywhere}
     </div>
   </section>
 
+
   <!-- ========== 痛点 ========== -->
   <section id="why">
     <div class="wrap">
@@ -702,31 +741,9 @@ html[lang="en"] .deck-caption span{overflow-wrap:anywhere}
         <article class="page-card page-card-cta reveal">
           <h3 data-i18n="prod_cta_h">自托管部署</h3>
           <p data-i18n="prod_cta_p">单端口部署，浏览器打开即用</p>
-          <a class="link" href="https://github.com/XiaoBinGan/OpenLog" target="_blank" rel="noopener">openlog.example.com:3001 →</a>
+          <a class="link" href="https://github.com/openlog-ops/OpenLog" target="_blank" rel="noopener">openlog.example.com:3001 →</a>
         </article>
       </div>
-    </div>
-  </section>
-
-  <!-- ========== AI Infra 能力层 ========== -->
-  <section id="infra">
-    <div class="wrap">
-      <div class="sec-head reveal">
-        <p class="kicker">AI Infra</p>
-        <h2 data-i18n="infra_h">AI Infra — 让模型真的跑起来</h2>
-        <p class="sec-sub" data-i18n="infra_sub">这一层把「模型 + 引擎 + vGPU 配额 + 副本」变成 inference / infra-test 里真在跑的服务：先预检、先出 diff、每一步都能回滚。</p>
-      </div>
-      <div class="pages-grid">
-        <article class="page-card reveal"><h3 data-i18n="infra_pre_h">三项预检</h3><p data-i18n="infra_pre_p">配额放得进卡？模型放得进配额？基准过得了门禁？前两个在 preview 里直接拦下；第三个目前只出报告，不拦 apply。</p></article>
-        <article class="page-card reveal"><h3 data-i18n="infra_steps_h">七步执行</h3><p data-i18n="infra_steps_p">护栏 → 干跑 → 快照 → 应用 → 滚动 → 配额实证 → 端点；任一步失败自动回滚。</p></article>
-        <article class="page-card reveal"><h3 data-i18n="infra_kv_h">KV 精确计算</h3><p data-i18n="infra_kv_p">读模型元数据（GGUF / config.json）算 KV，而不是查经验表 —— 混合架构 + GQA + int8 KV 的模型差过 80 倍。</p></article>
-        <article class="page-card reveal"><h3 data-i18n="infra_measured_h">实测优先</h3><p data-i18n="infra_measured_p">卸载型引擎（expert offload / mmap）磁盘文件 ≠ 显存占用，跑一次基准把实测值回填成权重口径。</p></article>
-      </div>
-      <article class="page-card page-card-cta reveal">
-        <h3 data-i18n="infra_scope_h">改动边界</h3>
-        <p data-i18n="infra_scope_p">写能力默认关闭（OPENLOG_K8S_INFRA=1 才启用）· 只动 inference / infra-test · 只改带 managedBy=openlog-infra 的对象</p>
-        <a class="link" href="https://github.com/XiaoBinGan/OpenLog/blob/main/docs/INFRA.md" target="_blank" rel="noopener">docs/INFRA.md →</a>
-      </article>
     </div>
   </section>
 
@@ -1028,8 +1045,8 @@ html[lang="en"] .deck-caption span{overflow-wrap:anywhere}
           <p data-i18n="cta_p">一个端口、一条命令、一个浏览器标签页。内网直接部署，不需要在宿主机装任何 agent。</p>
         </div>
         <div class="cta-actions">
-          <a class="btn btn-primary" href="https://github.com/XiaoBinGan/OpenLog" target="_blank" rel="noopener" data-i18n-html="cta_btn1">克隆仓库 <span aria-hidden="true">→</span></a>
-          <a class="btn btn-ghost" href="https://github.com/XiaoBinGan/OpenLog" target="_blank" rel="noopener" data-i18n="cta_btn2">部署文档</a>
+          <a class="btn btn-primary" href="https://github.com/openlog-ops/OpenLog" target="_blank" rel="noopener" data-i18n-html="cta_btn1">克隆仓库 <span aria-hidden="true">→</span></a>
+          <a class="btn btn-ghost" href="https://github.com/openlog-ops/OpenLog" target="_blank" rel="noopener" data-i18n="cta_btn2">部署文档</a>
         </div>
       </div>
     </div>

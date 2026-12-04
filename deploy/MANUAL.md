@@ -15,6 +15,60 @@
 - [10. 排障](#10-排障)
 - [11. 配置项全表](#11-配置项全表)
 - [12. 上线检查清单](#12-上线检查清单)
+- [13. 卸载](#13-卸载)
+- [0. 快速上手（5 分钟）](#0-快速上手5-分钟)
+
+---
+
+## 0. 快速上手（5 分钟）
+
+第一次接触？这三条路径挑一条，跑完就能看到界面。**先跑通再谈配置**。
+
+### 0.1 本机试跑（最省事，不碰服务器）
+
+```bash
+git clone https://github.com/openlog-ops/OpenLog && cd OpenLog
+npm install && npm run build && npm start          # 默认 SQLite + 3001 端口
+# 打开 http://127.0.0.1:3001/ ，令牌在 data/.auth_token
+```
+
+`npm start` 起的是生产模式单进程（HTTP + 采集 + WebSocket）。开发用 `npm run dev`（前后端分离 + 热更新）。
+
+### 0.2 离线包部署（目标机无外网）
+
+```bash
+# 开发机：打双架构离线包（含镜像 + 脚本 + 静态资源）
+npm run deploy:package
+
+# 目标机：把包拷进去，一条命令
+tar xzf openlog-deploy-<sha>.tar && cd openlog-deploy-<sha>
+bash deploy/install.sh                      # 默认 SQLite + 3001
+# bash deploy/install.sh --with-postgres    # 要 PostgreSQL
+# bash deploy/install.sh --port 8080        # 换端口
+```
+
+装完它会打印访问地址与令牌。**数据默认落在 `data/`**，重装不会丢。
+
+### 0.3 远程一键部署（开发机 → 服务器）
+
+```bash
+cp deploy/deploy.config.example.json deploy/.deploy.json   # 填 SSH 地址/账号
+cp deploy/deploy.env.example deploy/deploy.env              # 填数据库密码
+npm run deploy                                             # 备份 → 构建 → 启动 → 健康检查 → 失败自动回滚
+```
+
+### 0.4 装完先看这四个地方
+
+| 位置 | 看什么 | 期望 |
+|---|---|---|
+| `http://<host>:3001/` | 页面是否 200 | 出登录/仪表盘 |
+| `/api/health` | `dbReady: true` | 数据库就绪 |
+| `/api/version` | `version` / `commit` | 与部署的 tag 一致 |
+| `docker ps` | `openlog` | `(healthy)`，重启次数 0 |
+
+四个都对 → 安装成功，接着看 [第 2 节](#2-目录与配置文件) 了解目录，或直接进 [第 5 节](#5-升级到新版本) 学升级。
+
+> **遇到问题先看 [第 10 节 排障](#10-排障)**：里面按「页面打不开 / 数据库连不上 / 日志不采集 / 磁盘满」分类给了命令。
 
 ---
 
@@ -151,7 +205,7 @@ docker exec openlog-pg pg_isready -U openlog -d openlog
 
 ```bash
 # 方式 A：服务器能访问 GitHub
-git clone -b node https://github.com/XiaoBinGan/Openlog.git /workspace/Openlog-new
+git clone -b node https://github.com/openlog-ops/OpenLog.git /workspace/Openlog-new
 
 # 方式 B：服务器离线 —— 在开发机执行 npm run deploy，会自动 bundle 上传并 reset
 ```
@@ -432,6 +486,8 @@ docker images openlog --format '{{.Tag}} {{.CreatedAt}}' | head -10
 # A) 回到上一个镜像：最快，不改代码
 docker rm -f openlog
 docker run -d --name openlog --network host --restart unless-stopped \
+  --health-cmd "node -e \"fetch('http://127.0.0.1:'+(process.env.PORT||3011)+'/api/health').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))\"" \
+  --health-interval=30s --health-timeout=5s --health-retries=3 --health-start-period=40s \
   -e NODE_ENV=production -e PORT=3001 -e HOST=0.0.0.0 \
   -e OPENLOG_DB_TYPE=postgres \
   -e OPENLOG_DATABASE_URL='postgres://openlog:<密码>@127.0.0.1:5432/openlog' \
@@ -1018,10 +1074,20 @@ scp deploy/deploy.env.example deploy/deploy.sh user@new-host:/tmp/   # 或者 gi
 docker load -i /tmp/openlog-*.tar.gz
 # 按第 3 节起 PG + 准备 deploy.env
 docker run -d --name openlog --network host --restart unless-stopped \
+  --health-cmd "node -e \"fetch('http://127.0.0.1:'+(process.env.PORT||3011)+'/api/health').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))\"" \
+  --health-interval=30s --health-timeout=5s --health-retries=3 --health-start-period=40s \
   -e NODE_ENV=production -e PORT=3001 -e HOST=0.0.0.0 \
   $(grep -v '^#' /tmp/deploy.env | grep -E '^(OPENLOG|APP|DATA|LOGS|NETWORK)' | sed 's/^/-e /' | tr '\n' ' ') \
   -v <DATA_DIR>:/app/data -v openlog-logs:/app/logs openlog:latest
 ```
+
+> **关于 `--health-*`**：`restart=unless-stopped` 只在进程退出时生效，管不了
+> 「进程还活着但不回 HTTP」这种半死状态（连接池打满、事件循环卡死）。带上这组参数后，
+> `docker inspect --format '{{.State.Health.Status}}' openlog` 会给出 `starting/healthy/unhealthy`，
+> `docker ps` 也会显示 `(healthy)`。
+> 判据是「HTTP 状态码 < 500」而不是 200：开了 `OPENLOG_TOKEN` 时 `/api/health` 可能返回 401，
+> 401 说明进程在正常响应（鉴权中间件已经跑到了），同样算健康；5xx / 连接被拒 / 超时才算不健康。
+> `--health-start-period=40s` 是给冷启动（建库、连 PG、拉容器列表）留的余量。
 
 > `deploy/images/*.tar.gz` 已在 `.gitignore` 里，不会污染仓库。
 
@@ -1153,6 +1219,8 @@ cd /workspace/Openlog-new && git reset --hard <commit> && bash deploy/deploy.sh
 # B) 直接跑旧镜像（更快，不改代码）
 docker rm -f openlog
 docker run -d --name openlog --network host --restart unless-stopped \
+  --health-cmd "node -e \"fetch('http://127.0.0.1:'+(process.env.PORT||3011)+'/api/health').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))\"" \
+  --health-interval=30s --health-timeout=5s --health-retries=3 --health-start-period=40s \
   -e NODE_ENV=production -e PORT=3001 -e HOST=0.0.0.0 \
   -e OPENLOG_DB_TYPE=postgres \
   -e OPENLOG_DATABASE_URL='postgres://openlog:<密码>@127.0.0.1:5432/openlog' \
@@ -1327,3 +1395,61 @@ docker logs --tail 40 openlog 2>&1 | grep -iE 'error|uncaught' || echo '无错�
 
 **监控建议**：把 `GET /api/db/info` 接到外部探针（`ok:true` + `pool.waiting` 持续为 0），
 `npm run deploy` 前先确认 `deploy/.deploy.json` 与 `deploy/deploy.env` 都是最新配置。
+
+---
+
+## 13. 卸载
+
+卸载脚本 `deploy/uninstall.sh` 按「破坏程度」分三级，**默认只停容器**——数据、镜像、
+网络全部保留。必须显式升级才会删东西。
+
+### 13.1 先看看会动什么（不动线上）
+
+```bash
+bash deploy/uninstall.sh --list       # 只列出受影响的容器/数据/卷
+bash deploy/uninstall.sh --dry-run    # 打印将执行的每条命令
+```
+
+### 13.2 三级卸载
+
+| 命令 | 删什么 | 保留什么 | 什么时候用 |
+|---|---|---|---|
+| `bash deploy/uninstall.sh` | 只**停止**容器 | 容器、数据、镜像、网络 | 临时停服 / 排查 |
+| `--remove-container` | 停止 + **删容器** | 数据目录、镜像 | 换镜像重装（数据不丢） |
+| `--purge` | 容器 + **数据目录** | 镜像、日志卷 | 彻底重来（不可撤销） |
+
+`--purge` 时如果数据目录里有内容（配置 / SQLite / `.auth_token` / 历史指标），脚本会**额外警告一次**并要求二次确认；非交互环境（CI/脚本）必须显式加 `--yes`，否则直接退出——这是防误删的硬约束。
+
+### 13.3 连镜像一起清
+
+```bash
+bash deploy/uninstall.sh --purge --images
+```
+
+只删 `openlog:*` 的镜像（不动别的项目）。同一台机器上跑过多个版本时，这个会删全部版本。
+
+### 13.4 刻意不动的三样东西
+
+| 对象 | 为什么保留 | 要删怎么办 |
+|---|---|---|
+| PostgreSQL 容器（`openlog-pg`） | 可能被同机其它实例共用，删了会影响别人 | `--with-postgres`（容器）+ `--purge-db-volume`（数据卷） |
+| 日志卷（`openlog-logs`） | 排查历史，是出事后的第一手证据 | `--purge-logs` |
+| 代码目录 | 仓库本身，删了要重新 clone | 手动 `rm -rf` |
+
+### 13.5 卸载后重新部署
+
+```bash
+bash deploy/install.sh        # 离线包
+npm run deploy                # 仓库里
+```
+
+如果用的是 `--remove-container`（数据保留），重装后**配置和历史数据都在**，直接可用。
+用 `--purge` 则一切从零：需要重新配置模型接口、远程服务器、集群等。
+
+### 13.6 残留检查
+
+```bash
+docker ps -a | grep openlog      # 还有没有容器
+docker volume ls | grep openlog  # 还有没有卷
+docker images | grep openlog     # 还有没有镜像
+```
