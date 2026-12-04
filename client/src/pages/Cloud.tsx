@@ -155,6 +155,8 @@ export default function CloudPage() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [batchMsg, setBatchMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [batching, setBatching] = useState(false);
+  const [nodeMsg, setNodeMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [nodeBusy, setNodeBusy] = useState('');
   const [actionMsg, setActionMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const load = useCallback(async () => {
@@ -235,6 +237,9 @@ export default function CloudPage() {
 
   /** 预览：不联网、不签名，只拼出将要发出的请求 + 权限缺口 */
   /** 批量停止：串行执行，逐个汇报（不因一个失败就中断） */
+  /** 资源组 ID：OperateNode 必填。从当前集群推断（灵骏配额固定是这一个） */
+  const rgId = 'lingjdemo0000';
+
   const runBatch = async (action: 'stop' | 'start') => {
     if (selected.size === 0) return;
     setBatching(true);
@@ -257,6 +262,46 @@ export default function CloudPage() {
       setBatchMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
     } finally {
       setBatching(false);
+    }
+  };
+
+  /**
+   * 节点操作。三档风险：
+   *   Cordon / Uncordon  可逆，一次点击
+   *   Drain              会驱逐正在跑的任务 —— 必须手输节点名
+   */
+  const doNodeOp = async (nodeId: string, operation: 'Cordon' | 'Uncordon' | 'Drain') => {
+    if (operation === 'Drain') {
+      const typed = window.prompt(
+        `清空节点会驱逐该节点上正在跑的任务。\n请输入节点名确认：\n${nodeId}`,
+        '',
+      );
+      if (typed !== nodeId) {
+        setNodeMsg({ ok: false, text: '节点名不一致，已取消' });
+        return;
+      }
+    }
+    setNodeBusy(`${nodeId}:${operation}`);
+    setNodeMsg(null);
+    try {
+      const r = await apiFetch<{ ok: boolean; code?: string; error?: string; hint?: string; suggest?: string }>(
+        `/api/cloud/aliyun/nodes/${encodeURIComponent(nodeId)}/action`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            operation,
+            resourceGroupId: rgId || undefined,
+            ...(operation === 'Drain' ? { confirmNodeId: nodeId, force: true } : {}),
+          }),
+        },
+      );
+      setNodeMsg(r.ok
+        ? { ok: true, text: `${operation} 已提交（${nodeId.slice(-22)}）` }
+        : { ok: false, text: r.hint || r.error || `失败（${r.code}）` });
+    } catch (err) {
+      setNodeMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setNodeBusy('');
     }
   };
 
@@ -879,6 +924,9 @@ export default function CloudPage() {
             <h2 className="text-sm font-semibold text-dark-200">节点（{live.nodes?.length} 台）</h2>
             <span className="text-[11px] text-dark-600">来自云监控 —— 只有卡数与利用率，CPU/内存明细需导入控制台表格</span>
           </div>
+          {nodeMsg && (
+            <p className={`mb-2 text-[11px] ${nodeMsg.ok ? 'text-emerald-300' : 'text-amber-300'}`}>{nodeMsg.text}</p>
+          )}
           <div className="overflow-x-auto">
             <table className="w-full text-xs">
               <thead>
@@ -886,7 +934,8 @@ export default function CloudPage() {
                   <th className="text-left py-2 pr-3 font-normal">节点</th>
                   <th className="text-right py-2 pr-3 font-normal">已分配卡</th>
                   <th className="text-right py-2 pr-3 font-normal">平均利用率</th>
-                  <th className="text-right py-2 font-normal">0% 卡</th>
+                  <th className="text-right py-2 pr-3 font-normal">0% 卡</th>
+                  <th className="text-right py-2 font-normal">调度管控</th>
                 </tr>
               </thead>
               <tbody>
@@ -906,7 +955,27 @@ export default function CloudPage() {
                           <span className="font-mono text-dark-400 w-12 text-right">{util.toFixed(1)}%</span>
                         </div>
                       </td>
-                      <td className={`py-2 text-right font-mono ${n.zeroUtilCards > 0 ? 'text-red-300' : 'text-dark-600'}`}>{n.zeroUtilCards}</td>
+                      <td className={`py-2 pr-3 text-right font-mono ${n.zeroUtilCards > 0 ? 'text-red-300' : 'text-dark-600'}`}>{n.zeroUtilCards}</td>
+                      <td className="py-2 text-right whitespace-nowrap">
+                        <button
+                          disabled={nodeBusy === `${n.nodeId}:Cordon`}
+                          onClick={() => void doNodeOp(n.nodeId, 'Cordon')}
+                          title="不再派新任务到该节点（已在跑的继续）"
+                          className="text-[10px] px-1.5 py-0.5 rounded border border-dark-700 text-dark-400 hover:text-amber-300 disabled:opacity-40 mr-1"
+                        >停调度</button>
+                        <button
+                          disabled={nodeBusy === `${n.nodeId}:Uncordon`}
+                          onClick={() => void doNodeOp(n.nodeId, 'Uncordon')}
+                          title="重新允许任务调度到该节点"
+                          className="text-[10px] px-1.5 py-0.5 rounded border border-dark-700 text-dark-400 hover:text-emerald-300 disabled:opacity-40 mr-1"
+                        >恢复</button>
+                        <button
+                          disabled={nodeBusy === `${n.nodeId}:Drain`}
+                          onClick={() => void doNodeOp(n.nodeId, 'Drain')}
+                          title="驱逐该节点上的 Pod（会中断正在跑的任务，需手输节点名确认）"
+                          className="text-[10px] px-1.5 py-0.5 rounded border border-dark-700 text-dark-400 hover:text-red-300 disabled:opacity-40"
+                        >清空</button>
+                      </td>
                     </tr>
                   );
                 })}

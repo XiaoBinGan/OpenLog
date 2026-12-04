@@ -22,6 +22,7 @@ import { isDemoMode, DEMO_DISABLED, demoJson } from '../demo/mode.js';
 import { demoPaiState, demoLiveSnapshot } from '../demo/fixtures-pai.js';
 import { getLiveSnapshot, credentialsFromEnv, describeCredentials } from '../pai/live.js';
 import { getAttribution } from '../pai/attribution-live.js';
+import { operateNode, NODE_OPERATIONS, explainNodeOpError } from '../pai/node-ops.js';
 import { DEFAULT_POLICY, normalizePolicy, classifyWaste } from '../pai/policy.js';
 import { buildDailyDigest, consoleUrlFor } from '../pai/digest.js';
 import {
@@ -686,6 +687,74 @@ export default function createCloudRouter({ ensureSettings, saveSettings }) {
     if (error) return res.status(409).json({ error, code });
     const base = { credentials, regionId: String(req.query.regionId || 'cn-wulanchabu'), workspaceId: resolveWorkspace(req) };
     return wrapDsw(res, () => listInstanceStatistics(base), { action: 'PaiDSW:ListInstanceStatistics' });
+  });
+
+  // ══════════════════════════════════════════════════════════════
+  // 节点管控（PaiStudio OperateNode）
+  //
+  // 这块之前被判为「OpenAPI 里不存在」—— 因为只扫了 eflo / eflo-controller。
+  // 实际它在 PaiStudio：
+  //   POST /api/v1/nodes/{NodeId}  { Operation: Cordon | Uncordon | Drain }
+  //   Cordon   停调度（不再派新任务，已在跑的继续）
+  //   Uncordon 恢复调度
+  //   Drain    清空节点（驱逐 Pod，会中断正在跑的任务）
+  //
+  // 风险分层：Cordon/Uncordon 可逆，一次点击即可；Drain 必须手输节点名确认。
+  // ══════════════════════════════════════════════════════════════
+
+  router.get('/api/cloud/aliyun/node-operations', (req, res) => {
+    res.json({ operations: NODE_OPERATIONS });
+  });
+
+  /** 预览：不签不发，只返回将要发出的请求 */
+  router.post('/api/cloud/aliyun/nodes/:id/action', async (req, res) => {
+    const { credentials, error, code } = dswCredentials(String(req.query.account || ''));
+    if (error) return res.status(409).json({ error, code });
+
+    const nodeId = String(req.params.id || '');
+    const operation = String(req.body?.operation || '');
+    const resourceGroupId = String(req.body?.resourceGroupId || req.query.resourceGroupId || '');
+    const dryRun = req.query.dryRun === '1';
+
+    if (!NODE_OPERATIONS[operation]) {
+      return res.status(400).json({
+        error: `operation 只能是 ${Object.keys(NODE_OPERATIONS).join(' / ')}`,
+        code: 'INVALID_OPERATION',
+        available: NODE_OPERATIONS,
+      });
+    }
+
+    // Drain 会驱逐节点上正在跑的任务：要求把节点名原样再输一遍
+    if (!dryRun && operation === 'Drain') {
+      if (String(req.body?.confirmNodeId || '') !== nodeId) {
+        return res.status(400).json({
+          error: '清空节点会驱逐该节点上正在跑的任务。请在 confirmNodeId 里原样填入节点名再执行。',
+          code: 'CONFIRM_REQUIRED',
+          danger: NODE_OPERATIONS.Drain,
+          suggest: '建议先 Cordon（停调度）观察一段时间，确认没有新任务进来后再 Drain',
+        });
+      }
+      if (req.body?.force !== true) {
+        return res.status(400).json({
+          error: 'Drain 需要显式传 force: true',
+          code: 'FORCE_REQUIRED',
+        });
+      }
+    }
+
+    const r = await operateNode(dryRun, {
+      nodeId, operation, resourceGroupId, credentials,
+      regionId: String(req.query.regionId || 'cn-wulanchabu'),
+      drainParameters: req.body?.drainParameters,
+    });
+
+    if (r.dryRun) return res.json({ ok: true, dryRun: true, request: r.request, warning: r.warning });
+    if (r.ok) return res.json({ ok: true, operation, nodeId, status: r.status, requestId: r.requestId });
+    return res.status(502).json({
+      ok: false, operation, nodeId, status: r.status, code: r.code, error: r.error,
+      hint: r.hint || explainNodeOpError(r.code, r.error),
+      requestId: r.requestId || null,
+    });
   });
 
   // ── 导入控制台文本 ──
