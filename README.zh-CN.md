@@ -8,7 +8,7 @@
 
 > **离线包与打包脚本**：在 Apple Silicon Mac 上一条命令同时出两个架构 ——
 > `bash deploy/scripts/make-packages.sh`（amd64 + arm64，各自三重架构校验）；
-> 详见 [deploy/MANUAL.md](deploy/MANUAL.md)。预构建包见 [releases](https://github.com/XiaoBinGan/OpenLog/releases)。
+> 详见 [deploy/MANUAL.md](deploy/MANUAL.md)。预构建包见 [releases](https://github.com/openlog-ops/OpenLog/releases)。
 > `v1.0.0` 的 tag 是首个开源快照，不包含之后修的三处交付链路问题
 > （`.gitattributes` 钉死 LF、`install.sh` 架构自检、`make-package.sh` 打包脚本）。运行时代码无变化。
 
@@ -99,7 +99,7 @@ Grafana 可直接接 `/api/v1/*`（与 Prometheus HTTP API 同形状）。
 ### 安装
 
 ```bash
-git clone https://github.com/XiaoBinGan/OpenLog.git
+git clone https://github.com/openlog-ops/OpenLog.git
 cd OpenLog
 npm install
 cd client && npm install && cd ..
@@ -1246,5 +1246,5 @@ cd client && npx tsc -b
 模型能力探测按引擎无关的方式设计，感谢 [vLLM](https://github.com/vllm-project/vllm)、
 [SGLang](https://github.com/sgl-project/sglang)、[Ollama](https://ollama.com/)
 公开其 OpenAI 兼容层的行为差异。
-**官网：** https://xiaobingan.github.io/OpenLog/ · **仓库：** https://github.com/XiaoBinGan/OpenLog
+**官网：** https://openlog-ops.github.io/OpenLog/ · **仓库：** https://github.com/openlog-ops/OpenLog
 
