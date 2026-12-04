@@ -3,7 +3,7 @@
 ## Reporting a vulnerability
 
 Please **do not** open a public issue for security problems. Report privately via
-GitHub's [Security Advisories](https://github.com/XiaoBinGan/OpenLog/security/advisories/new).
+GitHub's [Security Advisories](https://github.com/openlog-ops/OpenLog/security/advisories/new).
 
 Include the affected version, a description of the issue, and reproduction steps if you
 have them. You can expect an initial response within a few days.
