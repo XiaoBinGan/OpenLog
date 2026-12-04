@@ -380,7 +380,9 @@ TOOL_CALL: {"tool":"<从上面清单里挑一个最匹配用户问题的>","args
   · "服务器连不上" → remote_servers，不是 cloud_pai_status
   · "集群/节点/Pod" → k8s_*，不是 cloud_pai_*
   · "模型服务/显存/配额给多了" → infra_services
-- 上面的示例给的是格式模板，工具名必须来自工具清单，照抄示例里的旧工具名会答错问题`;
+- 上面的示例给的是格式模板，工具名必须来自工具清单，照抄示例里的旧工具名会答错问题
+- **只用 "TOOL_CALL: {...}" 这一种写法**。不要输出 <|DSML| invoke>、<function_calls> 这类
+  其他框架的标记 —— 系统只解析 TOOL_CALL 与 FINAL 两种，其余会被当成普通文本原样显示给用户`;
 
 /** 把工具定义渲染成文本清单（给不支持原生 tools 的模型看） */
 export function renderToolsAsText(tools) {
@@ -444,9 +446,66 @@ function extractFirstJsonObject(text) {
  *   { kind:'final', content }             最终回答
  *   { kind:'text',  content }             普通文本
  */
+/**
+ * 解析 DeepSeek 原生的 DSML 工具调用格式。
+ *
+ * 真实样本（模型直接吐出来的）：
+ *   <｜｜DSML｜｜ calls>
+ *   <｜｜DSML｜｜ invoke name="query_metrics">
+ *   <｜｜DSML｜｜ parameter name="query" string="true">openlog_cpu_load_percent</｜｜DSML｜｜ parameter>
+ *   <｜｜DSML｜｜ parameter name="start" string="true">-24h</｜｜DSML｜｜ parameter>
+ *   </｜｜DSML｜｜ invoke>
+ *   </｜｜DSML｜｜ calls>
+ *
+ * 为什么必须认：文本协议只教了 `TOOL_CALL: {...}`，但 DeepSeek 系模型会自然
+ * 输出自己的 DSML 语法。不认它 → 六条调用一条都不执行，用户看到满屏原始标记。
+ *
+ * 容错：分隔符可能是全角 `｜` 也可能是半角 `|`，且数量不定；统一用 `[|｜]+` 匹配。
+ */
+export function parseDsmlToolCalls(raw) {
+  const text = String(raw || '');
+  if (!text) return [];
+
+  // 先切出每个 invoke 块（name 是工具名）
+  const invokeRe = /[<＜][|｜]+\s*DSML\s*[|｜]+\s*invoke\s+name\s*=\s*"([^"]+)"\s*[|｜]*[>＞]([\s\S]*?)[<＜]\/[|｜]+\s*DSML\s*[|｜]+\s*invoke\s*[|｜]*[>＞]/gi;
+  const calls = [];
+  let m;
+  while ((m = invokeRe.exec(text)) !== null) {
+    const tool = m[1];
+    const block = m[2] || '';
+    const args = {};
+    // 块内每个 parameter 是一个参数
+    const paramRe = /[<＜][|｜]+\s*DSML\s*[|｜]+\s*parameter\s+name\s*=\s*"([^"]+)"([^>＞]*)[>＞]([\s\S]*?)[<＜]\/[|｜]+\s*DSML\s*[|｜]+\s*parameter\s*[|｜]*[>＞]/gi;
+    let pm;
+    while ((pm = paramRe.exec(block)) !== null) {
+      const pname = pm[1];
+      const attrs = pm[2] || '';
+      const rawVal = (pm[3] || '').trim();
+      // string="true" 表示按字符串处理；否则尝试数字/布尔
+      if (/string\s*=\s*"?(true|1)"?/i.test(attrs)) {
+        args[pname] = rawVal;
+      } else if (/^-?\d+(\.\d+)?$/.test(rawVal)) {
+        args[pname] = Number(rawVal);
+      } else if (/^(true|false)$/i.test(rawVal)) {
+        args[pname] = rawVal.toLowerCase() === 'true';
+      } else {
+        args[pname] = rawVal;
+      }
+    }
+    if (tool) calls.push({ tool, args });
+  }
+  return calls;
+}
+
 export function parseToolProtocol(raw) {
   const text = String(raw || '').trim();
   if (!text) return { kind: 'text', content: '' };
+
+  // 优先试 DSML（DeepSeek 原生格式）—— 它和 TOOL_CALL 不会同时出现，
+  // 但如果先按 TOOL_CALL 切会切出空数组，DSML 就永远轮不到
+  const dsml = parseDsmlToolCalls(text);
+  if (dsml.length === 1) return { kind: 'tool', tool: dsml[0].tool, args: dsml[0].args };
+  if (dsml.length > 1) return { kind: 'tools', calls: dsml };
 
   const segments = text.split(/TOOL_CALL\s*[:：]/i).slice(1);
   const calls = [];
@@ -538,6 +597,6 @@ export default {
   getCachedToolSupport, setCachedToolSupport, isToolUnsupportedError,
   looksLikeUncalledToolUse, looksLikeFakeExecution,
   extractModelWindow, probeModelWindow,
-  TOOL_PROTOCOL_PROMPT, renderToolsAsText, parseToolProtocol,
+  TOOL_PROTOCOL_PROMPT, renderToolsAsText, parseToolProtocol, parseDsmlToolCalls,
   renderToolResultForTextProtocol, extractDelta, adaptRequestParams,
 };

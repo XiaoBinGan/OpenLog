@@ -127,3 +127,51 @@ describe('文本协议提示词不误导工具选择', () => {
     expect(src).toContain('这与 remote_servers 完全无关');
   });
 });
+
+describe('DSML 工具调用（DeepSeek 原生格式）', () => {
+  const DSML_SAMPLE = `<｜｜DSML｜｜ calls>
+<｜｜DSML｜｜ invoke name="query_metrics">
+<｜｜DSML｜｜ parameter name="query" string="true">openlog_memory_usage_percent</｜｜DSML｜｜ parameter>
+<｜｜DSML｜｜ parameter name="start" string="true">-24h</｜｜DSML｜｜ parameter>
+<｜｜DSML｜｜ parameter name="end" string="true">now</｜｜DSML｜｜ parameter>
+</｜｜DSML｜｜ invoke>
+<｜｜DSML｜｜ invoke name="local_system_stats">
+</｜｜DSML｜｜ invoke>
+</｜｜DSML｜｜ calls>`;
+
+  it('解析出多个 DSML 调用（模型一次查六项时不能只执行第一个）', async () => {
+    const { parseToolProtocol } = await import('../llm-provider.js');
+    const r = parseToolProtocol(DSML_SAMPLE);
+    expect(r.kind).toBe('tools');
+    expect(r.calls.map((c) => c.tool)).toEqual(['query_metrics', 'local_system_stats']);
+  });
+
+  it('参数按 string="true" 保留为字符串，否则推断类型', async () => {
+    const { parseDsmlToolCalls } = await import('../llm-provider.js');
+    const calls = parseDsmlToolCalls(DSML_SAMPLE);
+    expect(calls[0].args.query).toBe('openlog_memory_usage_percent');
+    expect(calls[0].args.start).toBe('-24h');   // string="true" → 不当成数字
+    expect(calls[1].args).toEqual({});          // 无参调用
+  });
+
+  it('半角竖线同样能解析（渲染前后分隔符可能不同）', async () => {
+    const { parseDsmlToolCalls } = await import('../llm-provider.js');
+    const half = '<|DSML| invoke name="cloud_pai_status"><|DSML| parameter name="quotaId" string="true">q1</|DSML| parameter></|DSML| invoke>';
+    const calls = parseDsmlToolCalls(half);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].tool).toBe('cloud_pai_status');
+    expect(calls[0].args.quotaId).toBe('q1');
+  });
+
+  it('DSML 与 TOOL_CALL 不会互相干扰', async () => {
+    const { parseToolProtocol } = await import('../llm-provider.js');
+    expect(parseToolProtocol('TOOL_CALL: {"tool":"a","args":{}}').kind).toBe('tool');
+    expect(parseToolProtocol(DSML_SAMPLE).kind).toBe('tools');
+  });
+
+  it('提示词里说明只认 TOOL_CALL / FINAL，减少模型输出 DSML', async () => {
+    const { TOOL_PROTOCOL_PROMPT } = await import('../llm-provider.js');
+    expect(TOOL_PROTOCOL_PROMPT).toMatch(/TOOL_CALL/);
+    expect(TOOL_PROTOCOL_PROMPT).toMatch(/DSML|不要输出.*标记/);
+  });
+});
