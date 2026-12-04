@@ -82,7 +82,7 @@ Swagger 给不出 QPS —— 那是流量事实，只在服务自己的访问日
 
 ## 本版：首个开源发布（v1.0.0）
 
-这是 OpenLog 开源后的第一个发布版本。仓库：https://github.com/XiaoBinGan/OpenLog
+这是 OpenLog 开源后的第一个发布版本。仓库：https://github.com/openlog-ops/OpenLog
 
 除上一版的功能外，本版包含：
 
@@ -90,7 +90,7 @@ Swagger 给不出 QPS —— 那是流量事实，只在服务自己的访问日
 - **CONTRIBUTING.md / SECURITY.md** —— 后者如实写威胁模型：本项目会执行 shell、连 SSH，
   那是用途不是缺陷；同时列出使用者必须自己做的四件事
 - **Issue / PR 模板**
-- **官网 Pages** —— https://xiaobingan.github.io/OpenLog/ ，由 Actions 从 site/ 直接发布
+- **官网 Pages** —— https://openlog-ops.github.io/OpenLog/ ，由 Actions 从 site/ 直接发布
 - 仓库瘦身：121 MiB → 6.6 MiB（清掉历史里误提交的归档 zip、编译产物、SQLite 数据库）
 
 ## 上一版：容量告警强制弹窗（内存 >90% / 磁盘 >80%）
