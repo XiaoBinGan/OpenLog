@@ -159,17 +159,25 @@ export default function CloudPage() {
   const [nodeBusy, setNodeBusy] = useState('');
   const [actionMsg, setActionMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  /**
+   * 拉集群状态。
+   *
+   * `silent` 用于刷新/轮询：**不设置 loading、不清空旧数据**。
+   * 之前每次刷新都 setLoading(true)，条件渲染把整块内容卸载再挂载 ——
+   * 表现就是页面闪一下、滚动位置也丢了。
+   */
+  const load = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     setError('');
     try {
       const data = await apiFetch<ClusterState>('/api/cloud/aliyun/state');
       setState(data);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
-      setState(null);
+      // 静默刷新失败时保留旧数据，只提示错误，不清空页面
+      if (!silent) setState(null);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, []);
 
@@ -180,8 +188,8 @@ export default function CloudPage() {
    * 与 state 并行拉 —— state 给「分配量」，live 给「有没有在算」，
    * 两者缺一个都说明不了浪费。
    */
-  const loadLive = useCallback(async (force = false) => {
-    setLiveLoading(true);
+  const loadLive = useCallback(async (force = false, silent = false) => {
+    if (!silent) setLiveLoading(true);
     try {
       // 不传 quotaId：由服务端按 OPENLOG_PAI_QUOTA 决定（资源 ID 不该出现在前端）
       const q = new URLSearchParams({ windowMinutes: '60' });
@@ -192,11 +200,20 @@ export default function CloudPage() {
       // 没有凭证/采集失败都不算页面错误 —— 粘贴导入那条路仍然可用
       setLive(null);
     } finally {
-      setLiveLoading(false);
+      if (!silent) setLiveLoading(false);
     }
   }, []);
 
   useEffect(() => { void loadLive(); }, [loadLive]);
+
+  /**
+   * 动态刷新：每 30 秒静默拉一次实时数据。
+   * 用 silent=true，页面内容不卸载、不闪烁，只有数字在变。
+   */
+  useEffect(() => {
+    const timer = setInterval(() => { void loadLive(false, true); }, 30_000);
+    return () => clearInterval(timer);
+  }, [loadLive]);
 
   useEffect(() => {
     apiFetch<{ policy: PaiPolicy }>('/api/cloud/aliyun/policy')
@@ -258,7 +275,8 @@ export default function CloudPage() {
           : `${r.succeeded}/${r.total} 成功；失败原因：${firstFail?.permission?.hint || firstFail?.error || '见控制台'}`,
       });
       if (r.ok) setSelected(new Set());
-      void loadAttribution(true);
+      // 只静默刷新实时数据；归因要 14 次上游调用、约 4 秒，不该在每次操作后重跑
+      void loadLive(false, true);
     } catch (err) {
       setBatchMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -419,8 +437,9 @@ export default function CloudPage() {
             </span>
           )}
           <button
-            onClick={() => void load()}
+            onClick={() => { void load(true); void loadLive(false, true); }}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs text-dark-400 hover:bg-dark-800 border border-dark-700"
+            title="增量刷新：保留当前内容，只更新数字"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
             刷新
@@ -832,7 +851,7 @@ export default function CloudPage() {
         <InstanceDrawer
           instanceId={detailFor}
           onClose={() => setDetailFor('')}
-          onActionDone={() => void loadAttribution(true)}
+          onActionDone={() => void loadLive(false, true)}
         />
       )}
 
